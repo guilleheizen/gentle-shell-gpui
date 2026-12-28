@@ -42,9 +42,9 @@ enum State {
 
 /// The running `gentle-shell tower`. Closing its input stops it: the app
 /// quitting or crashing closes it too, so no server outlives the app.
-struct Server {
-    child: Child,
-    stdin: Option<ChildStdin>,
+pub(crate) struct Server {
+    pub(crate) child: Child,
+    pub(crate) stdin: Option<ChildStdin>,
 }
 
 impl Drop for Server {
@@ -68,7 +68,7 @@ const TIED: &str = concat!(
 
 /// `command` run so that it ends when its input closes. Unix wraps it in
 /// [`TIED`]; Windows ends it on drop.
-fn tied_to_stdin(command: Command) -> Command {
+pub(crate) fn tied_to_stdin(command: Command) -> Command {
     if cfg!(not(unix)) {
         return command;
     }
@@ -92,7 +92,7 @@ fn tied_to_stdin(command: Command) -> Command {
 
 /// Reads `pipe` to its end on a thread of its own, so the server never
 /// blocks writing to it.
-fn drain(pipe: impl std::io::Read + Send + 'static) {
+pub(crate) fn drain(pipe: impl std::io::Read + Send + 'static) {
     std::thread::spawn(move || std::io::copy(&mut { pipe }, &mut std::io::sink()));
 }
 

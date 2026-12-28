@@ -157,6 +157,7 @@ pub fn run(
         crate::shared::command_key::init(cx);
         crate::features::backend::init(cx);
         crate::features::panel_providers::init(cx);
+        crate::features::web_apps::init(cx);
         crate::features::terminal::init(cx);
         workspace::last_tab::init(cx);
         workspace::remote_close::init(cx);

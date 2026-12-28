@@ -479,6 +479,7 @@ impl Workspace {
             PaneKind::History => factories.history,
             PaneKind::Canvas => factories.canvas,
             PaneKind::Tower => factories.tower,
+            PaneKind::WebApp => factories.web_app,
             PaneKind::Agent | PaneKind::Browser => None,
         };
         let Some(factory) = factory else {
@@ -514,6 +515,8 @@ impl Workspace {
                 canvas_cwd.unwrap_or_else(|| root.to_path_buf()),
                 Some(target),
             ),
+            // Its target is its id, saved as its path.
+            PaneKind::WebApp => (root.to_path_buf(), Some(target)),
             _ => (target, None),
         };
         // A terminal whose shell exits (`exit`, Ctrl-D) closes its pane; a
@@ -897,7 +900,8 @@ impl Workspace {
             | PaneKind::File
             | PaneKind::History
             | PaneKind::Canvas
-            | PaneKind::Tower => self.new_factory_pane(kind, target, window, cx),
+            | PaneKind::Tower
+            | PaneKind::WebApp => self.new_factory_pane(kind, target, window, cx),
         }
     }
 
@@ -983,6 +987,14 @@ impl Workspace {
                 PaneFactories::get(cx).tower.as_ref()?;
                 let cwd = opened_in(cx, window);
                 self.new_factory_pane_at(PaneKind::Tower, cwd, &root, window, cx)?
+            }
+            // Only while `webApps` still names it.
+            PaneKind::WebApp => {
+                let id = saved.path.as_ref()?.to_str()?;
+                crate::features::web_apps::config(id, cx)?;
+                PaneFactories::get(cx).web_app.as_ref()?;
+                let target = PathBuf::from(id);
+                return self.new_factory_pane_at(PaneKind::WebApp, target, &root, window, cx);
             }
             PaneKind::History => {
                 PaneFactories::get(cx).history.as_ref()?;

@@ -28,7 +28,8 @@ pub use store::{load, load_image, remove_image, save, save_image};
 pub struct SavedPane {
     pub kind: PaneKind,
     pub cwd: PathBuf,
-    /// The file a file or canvas pane shows.
+    /// The file a file or canvas pane shows; a web app pane's id
+    /// (`webApps`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<PathBuf>,
     /// The conversation an agent pane had, resumed when it still exists.

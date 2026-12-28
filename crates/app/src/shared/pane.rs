@@ -67,6 +67,10 @@ pub enum PaneKind {
     Canvas,
     /// Gentle Tower ([`crate::features::tower::TowerView`]).
     Tower,
+    /// A web app from `settings.json`'s `webApps`
+    /// ([`crate::features::web_apps::WebAppView`]); the pane's path is its
+    /// id.
+    WebApp,
     /// A live browser stage; never part of a saved workspace.
     #[serde(skip)]
     Browser,
@@ -81,6 +85,7 @@ impl PaneKind {
             PaneKind::History => IconName::GitGraph,
             PaneKind::Canvas => IconName::PenTool,
             PaneKind::Tower => IconName::Building2,
+            PaneKind::WebApp => IconName::Puzzle,
             PaneKind::Browser => IconName::Globe,
         }
     }
@@ -123,6 +128,8 @@ pub struct PaneFactories {
     pub canvas: Option<PaneFactory>,
     /// Gentle Tower for a folder.
     pub tower: Option<PaneFactory>,
+    /// A web app's tab; the target is its id.
+    pub web_app: Option<PaneFactory>,
 }
 
 impl Global for PaneFactories {}
