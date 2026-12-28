@@ -568,6 +568,97 @@ impl Workspace {
         })
     }
 
+    /// Whether `pane` is web app `id`'s tab.
+    fn is_web_app(&self, pane: PaneId, id: &str) -> bool {
+        self.panes.get(&pane).is_some_and(|pane| {
+            pane.item.kind == PaneKind::WebApp
+                && pane.path.as_deref() == Some(std::path::Path::new(id))
+        })
+    }
+
+    /// Web app `id`'s pane in the shown tab; like Tower, it has its own tab.
+    fn shown_web_app(&self, id: &str) -> Option<PaneId> {
+        self.tab()?
+            .leaves()
+            .into_iter()
+            .find(|pane| self.is_web_app(*pane, id))
+    }
+
+    /// Web app `id`'s rail icon, as Tower's: closes its tab when it is the
+    /// shown one, else reveals the one the window has, else opens it.
+    fn toggle_web_app(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay.is_some() {
+            self.close_overlay(window, cx);
+        }
+        if let Some(pane) = self.shown_web_app(id) {
+            self.close_pane(pane, window, cx);
+        } else if let Some(pane) = self
+            .panes
+            .keys()
+            .copied()
+            .find(|pane| self.is_web_app(*pane, id))
+        {
+            self.reveal_pane(pane, window, cx);
+        } else {
+            self.open_tab(PaneKind::WebApp, PathBuf::from(id), None, None, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// One rail icon per configured web app, in `webApps` order.
+    fn web_app_rail(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(apps) = crate::features::web_apps::web_apps(cx) else {
+            return Vec::new();
+        };
+        let apps: Vec<_> = apps
+            .read(cx)
+            .list()
+            .iter()
+            .map(|app| (app.id().to_string(), app.title(), app.icon()))
+            .collect();
+        apps.into_iter()
+            .map(|(id, title, icon)| {
+                let icon = extension_panels::provider_icon(icon.as_ref());
+                self.web_app_button(id, title, icon, cx)
+            })
+            .collect()
+    }
+
+    /// A web app's rail icon, drawn as a tool's; selected while its tab is
+    /// the shown one.
+    fn web_app_button(
+        &self,
+        id: String,
+        title: SharedString,
+        icon: Icon,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let selected = self.shown_web_app(&id).is_some();
+        let name = format!("web-app-{id}");
+        h_flex()
+            .id(SharedString::from(name.clone()))
+            .debug_selector(move || name)
+            .role(Role::Button)
+            .aria_label(title.clone())
+            .aria_toggled(selected.into())
+            .size(rems(34. / 16.))
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .cursor_pointer()
+            .when(selected, |d| d.bg(ui::raised()).text_color(ui::fg()))
+            .when(!selected, |d| {
+                d.text_color(ui::muted())
+                    .hover(|d| d.bg(ui::surface_hover()))
+            })
+            .tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx))
+            .on_click(cx.listener(move |this, _, window, cx| this.toggle_web_app(&id, window, cx)))
+            .child(icon)
+            .test_support()
+            .into_any_element()
+    }
+
     /// Keep the owning session, but only display panels from the visible tab.
     pub(super) fn agents_overlay_session(&self, cx: &App) -> Option<Entity<SessionView>> {
         self.tab_session(cx, |session| session.read(cx).agents_panel_open())
@@ -1056,13 +1147,16 @@ impl Workspace {
         } else {
             "layout-right-scroll"
         };
-        // After the built-in tools, the panel providers' then the panels
-        // the shown tab's agent declared.
+        // After the built-in tools, the web apps', the panel providers'
+        // then the panels the shown tab's agent declared.
         let extensions = if placement == ToolPlacement::Right {
-            self.extension_rail(cx)
-                .into_iter()
-                .map(|(panel, title, icon)| self.extension_button(panel, title, icon, cx))
-                .collect()
+            let mut rail = self.web_app_rail(cx);
+            rail.extend(
+                self.extension_rail(cx)
+                    .into_iter()
+                    .map(|(panel, title, icon)| self.extension_button(panel, title, icon, cx)),
+            );
+            rail
         } else {
             Vec::new()
         };
@@ -2278,5 +2372,205 @@ mod extension_panel_tests {
             failed,
             crate::features::panel_providers::State::Failed(Some("agent down".into()))
         );
+    }
+
+    #[cfg(unix)]
+    /// [`with_providers`] with an agent's tab, the app's panes, the idle
+    /// provider `zeta` and the web apps `configs`.
+    fn with_web_apps(
+        cx: &mut TestAppContext,
+        configs: Vec<gentle_core::web_app::WebAppConfig>,
+    ) -> (
+        Entity<Workspace>,
+        Entity<crate::features::panel_providers::Providers>,
+        VisualTestContext,
+        crate::TestDir,
+    ) {
+        crate::features::web_apps::tests::start(cx, configs);
+        let (workspace, providers, mut cx, dir) = with_providers(cx, vec![idle("zeta")], true);
+        cx.update(|_, cx| crate::app::integration::register(cx));
+        (workspace, providers, cx, dir)
+    }
+
+    #[cfg(unix)]
+    /// The web app `id`'s pane, wherever it is in the window.
+    fn web_pane(
+        workspace: &Entity<Workspace>,
+        cx: &mut VisualTestContext,
+        id: &str,
+    ) -> Option<usize> {
+        workspace.read_with(cx, |ws, _| {
+            ws.panes
+                .iter()
+                .find(|(_, pane)| {
+                    pane.item.kind == crate::shared::pane::PaneKind::WebApp
+                        && pane.path.as_deref() == Some(std::path::Path::new(id))
+                })
+                .map(|(pane, _)| *pane)
+        })
+    }
+
+    #[cfg(unix)]
+    fn in_shown_tab(
+        workspace: &Entity<Workspace>,
+        cx: &mut VisualTestContext,
+        pane: usize,
+    ) -> bool {
+        workspace.read_with(cx, |ws, _| {
+            ws.tab().is_some_and(|tab| tab.leaves().contains(&pane))
+        })
+    }
+
+    #[cfg(unix)]
+    /// Run until web app pane `pane` shows its page; the page.
+    fn page(workspace: &Entity<Workspace>, cx: &mut VisualTestContext, pane: usize) -> String {
+        for _ in 0..500 {
+            cx.run_until_parked();
+            let url = workspace.read_with(cx, |ws, cx| {
+                let view = ws.panes[&pane]
+                    .item
+                    .view
+                    .clone()
+                    .downcast::<crate::features::web_apps::WebAppView>()
+                    .ok()?;
+                view.read(cx).url().map(str::to_string)
+            });
+            if let Some(url) = url {
+                return url;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("pane {pane} never showed its page");
+    }
+
+    #[cfg(unix)]
+    /// A web app that writes its pid to `pid` and announces `url`.
+    fn serving(id: &str, url: &str, pid: &std::path::Path) -> gentle_core::web_app::WebAppConfig {
+        let script = format!(
+            "echo $$ > \"$0\"; printf '%s\\n' '{}'; exec sleep 600",
+            crate::features::web_apps::tests::ready(url)
+        );
+        crate::features::web_apps::tests::sh(id, &script, pid)
+    }
+
+    /// S2/S3: a web app's icon sits after the built-in tools and before
+    /// the providers', named by its title. Clicking it opens its tab, which
+    /// runs the program and shows its page; from another tab it reveals
+    /// that one; on the shown tab it closes it, and the program stops.
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_web_app_icon_toggles_its_tab_like_tower(cx: &mut TestAppContext) {
+        use crate::features::web_apps::tests::{alive, pid_in, wait_dead};
+        let files = crate::TestDir::new();
+        let pid = files.0.join("pid");
+        let url = "http://127.0.0.1:4321/t0k3n/";
+        let (workspace, providers, mut cx, dir) =
+            with_web_apps(cx, vec![serving("wiki", url, &pid)]);
+        let icon = cx.debug_bounds("web-app-wiki").expect("its icon");
+        let built_in = cx.debug_bounds("layout-shortcut-Sessions").unwrap();
+        let provider = cx.debug_bounds("panel-provider-zeta").unwrap();
+        assert!(built_in.top() < icon.top(), "after the built-in tools");
+        assert!(icon.top() < provider.top(), "before the providers");
+        let node = &nodes("web-app-wiki", &mut cx)[0];
+        assert_eq!(node["aria"]["label"], "wiki title");
+        assert_eq!(node["aria"]["toggled"], "False");
+        assert!(
+            web_pane(&workspace, &mut cx, "wiki").is_none(),
+            "not started"
+        );
+
+        click(&workspace, &mut cx, "web-app-wiki");
+        let pane = web_pane(&workspace, &mut cx, "wiki").expect("its tab");
+        assert!(in_shown_tab(&workspace, &mut cx, pane));
+        let title = workspace.read_with(&cx, |ws, cx| (ws.panes[&pane].item.title)(cx));
+        assert_eq!(title, "wiki title");
+        assert_eq!(page(&workspace, &mut cx, pane), url);
+        assert_eq!(nodes("web-app-wiki", &mut cx)[0]["aria"]["toggled"], "True");
+        let pid = pid_in(&pid);
+        assert!(alive(&pid));
+
+        // From another tab, the click reveals the one it has.
+        let root = dir.0.clone();
+        act(&workspace, &mut cx, |ws, window, cx| {
+            ws.open_agent_tab(root, window, cx)
+        });
+        assert!(!in_shown_tab(&workspace, &mut cx, pane));
+        assert_eq!(
+            nodes("web-app-wiki", &mut cx)[0]["aria"]["toggled"],
+            "False"
+        );
+        let count = workspace.read_with(&cx, |ws, _| ws.panes.len());
+        click(&workspace, &mut cx, "web-app-wiki");
+        assert!(in_shown_tab(&workspace, &mut cx, pane), "revealed");
+        assert_eq!(
+            workspace.read_with(&cx, |ws, _| ws.panes.len()),
+            count,
+            "no second one"
+        );
+
+        // On the shown tab, the click closes it and its program stops.
+        click(&workspace, &mut cx, "web-app-wiki");
+        assert!(web_pane(&workspace, &mut cx, "wiki").is_none(), "closed");
+        assert!(wait_dead(&pid), "{pid} outlived its tab");
+        assert!(drawn(&mut cx, "web-app-wiki"), "the icon stays");
+        stop(&providers, &mut cx);
+    }
+
+    /// S3: a web app announcing a page that is not on this computer shows
+    /// its failure in its tab instead.
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_refused_web_app_url_fails_in_its_tab(cx: &mut TestAppContext) {
+        let files = crate::TestDir::new();
+        let refused = serving("far", "http://example.com:8080/", &files.0.join("pid"));
+        let (workspace, providers, mut cx, _dir) = with_web_apps(cx, vec![refused]);
+        click(&workspace, &mut cx, "web-app-far");
+        assert!(web_pane(&workspace, &mut cx, "far").is_some());
+        until_drawn(&mut cx, "web-app-failed");
+        assert!(!drawn(&mut cx, "web-app-starting"));
+        stop(&providers, &mut cx);
+    }
+
+    /// S3: a web app's tab is saved with its id and restored from it, and
+    /// not restored once `webApps` no longer names it.
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_web_app_tab_is_saved_with_its_id(cx: &mut TestAppContext) {
+        let files = crate::TestDir::new();
+        let config = serving("wiki", "http://localhost:4321/", &files.0.join("pid"));
+        let (workspace, providers, mut cx, _dir) = with_web_apps(cx, vec![config]);
+        click(&workspace, &mut cx, "web-app-wiki");
+        let pane = web_pane(&workspace, &mut cx, "wiki").unwrap();
+        let saved = workspace
+            .read_with(&cx, |ws, cx| ws.saved_pane(pane, cx))
+            .expect("saved");
+        assert_eq!(saved.kind, crate::shared::pane::PaneKind::WebApp);
+        assert_eq!(saved.path.as_deref(), Some(std::path::Path::new("wiki")));
+        let json = serde_json::to_value(&saved).unwrap();
+        assert_eq!(json["kind"], "web_app");
+        assert_eq!(
+            serde_json::from_value::<crate::features::workspaces::SavedPane>(json).unwrap(),
+            saved
+        );
+
+        let restored = act(&workspace, &mut cx, |ws, window, cx| {
+            ws.restore_pane_in_space(0, &saved, window, cx)
+        })
+        .expect("restored");
+        assert_ne!(restored, pane);
+        let path = workspace.read_with(&cx, |ws, _| ws.panes[&restored].path.clone());
+        assert_eq!(path.as_deref(), Some(std::path::Path::new("wiki")));
+
+        let gone = crate::features::workspaces::SavedPane {
+            path: Some("gone".into()),
+            ..saved
+        };
+        let count = workspace.read_with(&cx, |ws, _| ws.panes.len());
+        let restored = act(&workspace, &mut cx, |ws, window, cx| {
+            ws.restore_pane_in_space(0, &gone, window, cx)
+        });
+        assert_eq!(restored, None, "no longer configured");
+        assert_eq!(workspace.read_with(&cx, |ws, _| ws.panes.len()), count);
+        stop(&providers, &mut cx);
     }
 }
