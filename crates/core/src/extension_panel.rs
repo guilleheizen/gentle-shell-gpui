@@ -571,6 +571,52 @@ mod tests {
     /// P2: from the panel's page, its own origin stays; any other http(s)
     /// page leaves for the app's browser; anything else goes nowhere.
     #[test]
+    fn obfuscated_loopback_forms_normalize_to_loopback() {
+        for (raw, shown) in [
+            ("http://2130706433/", "http://127.0.0.1/"),
+            ("http://0x7f.0.0.1/", "http://127.0.0.1/"),
+            ("http://0177.0.0.1/", "http://127.0.0.1/"),
+            ("http://127.1/", "http://127.0.0.1/"),
+            ("http://127.0.0.1./", "http://127.0.0.1/"),
+            ("http://%6c%6fcalhost/", "http://localhost/"),
+            ("http://ｌｏｃａｌｈｏｓｔ/", "http://localhost/"),
+            ("http://:@127.0.0.1/", "http://127.0.0.1/"),
+            (
+                "http://127.0.0.1\\@evil.com/",
+                "http://127.0.0.1/@evil.com/",
+            ),
+        ] {
+            assert_eq!(page_url(raw).as_deref(), Some(shown), "{raw}");
+        }
+        for raw in [
+            "http://[::ffff:127.0.0.1]/",
+            "http://[::]/",
+            "http://0/",
+            "http://localhost%00.evil.com/",
+            "http://[::1%251]/",
+        ] {
+            assert_eq!(page_url(raw), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn navigation_blocks_odd_schemes_and_keeps_the_same_ip() {
+        let page = "http://127.0.0.1:8123/#t=a";
+        for to in [
+            "JAVASCRIPT:alert(1)",
+            "view-source:http://127.0.0.1:8123/",
+            "ws://127.0.0.1:8123/",
+            "about:blank#x",
+        ] {
+            assert_eq!(navigation(page, to), Navigation::Block, "{to}");
+        }
+        assert_eq!(
+            navigation(page, "http://2130706433:8123/x"),
+            Navigation::Stay
+        );
+    }
+
+    #[test]
     fn navigation_stays_on_the_pages_origin() {
         let page = "http://127.0.0.1:8123/#t=abc";
         for target in [
