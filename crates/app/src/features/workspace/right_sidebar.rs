@@ -2573,4 +2573,35 @@ mod extension_panel_tests {
         assert_eq!(workspace.read_with(&cx, |ws, _| ws.panes.len()), count);
         stop(&providers, &mut cx);
     }
+
+    /// S3: closing the tab of a web app that ignores SIGTERM returns at
+    /// once, and the program and its child are killed shortly after.
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn closing_a_deaf_web_app_tab_never_hangs(cx: &mut TestAppContext) {
+        use crate::features::web_apps::tests::{alive, deaf, pids_in, wait_dead, watchdog};
+        use std::sync::atomic::Ordering;
+        let files = crate::TestDir::new();
+        let file = files.0.join("pids");
+        let (workspace, providers, mut cx, _dir) = with_web_apps(cx, vec![deaf("deaf", &file)]);
+        click(&workspace, &mut cx, "web-app-deaf");
+        let pane = web_pane(&workspace, &mut cx, "deaf").expect("its tab");
+        page(&workspace, &mut cx, pane);
+        let pids = pids_in(&file);
+        assert!(pids.iter().all(|pid| alive(pid)));
+        let done = watchdog(pids.clone(), std::time::Duration::from_secs(10));
+        let started = std::time::Instant::now();
+        click(&workspace, &mut cx, "web-app-deaf");
+        let elapsed = started.elapsed();
+        done.store(true, Ordering::SeqCst);
+        assert!(web_pane(&workspace, &mut cx, "deaf").is_none(), "closed");
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "closing blocked {elapsed:?}"
+        );
+        for pid in &pids {
+            assert!(wait_dead(pid), "{pid} survived its tab");
+        }
+        stop(&providers, &mut cx);
+    }
 }

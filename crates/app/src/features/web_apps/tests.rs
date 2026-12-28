@@ -90,6 +90,47 @@ mod running {
         panic!("no pid in {}", path.display());
     }
 
+    /// Kills `pids` with SIGKILL after `after`, unless the returned flag
+    /// is set first: a hung stop then ends, so the test fails instead of
+    /// hanging (and pids that may have been reused are never touched).
+    pub(crate) fn watchdog(
+        pids: Vec<String>,
+        after: Duration,
+    ) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let cancelled = done.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(after);
+            if !cancelled.load(Ordering::SeqCst) {
+                for pid in pids {
+                    let _ = std::process::Command::new("kill")
+                        .args(["-KILL", &pid])
+                        .status();
+                }
+            }
+        });
+        done
+    }
+
+    /// A web app that ignores SIGTERM, as does the child it starts; it
+    /// writes both pids to `$0` and announces a local page.
+    pub(crate) fn deaf(id: &str, pids: &Path) -> WebAppConfig {
+        let script = format!(
+            "trap '' TERM; sleep 600 & echo $$ $! > \"$0\"; printf '%s\\n' '{}'; wait",
+            ready("http://127.0.0.1:4321/")
+        );
+        sh(id, &script, pids)
+    }
+
+    /// The pids `path` lists once the program wrote them.
+    pub(crate) fn pids_in(path: &Path) -> Vec<String> {
+        pid_in(path)
+            .split_whitespace()
+            .map(str::to_string)
+            .collect()
+    }
+
     fn open(cx: &mut TestAppContext, config: WebAppConfig) -> Entity<WebAppView> {
         let id = config.id.clone();
         start(cx, vec![config]);
@@ -181,6 +222,54 @@ mod running {
         cx.run_until_parked();
         assert!(weak.upgrade().is_none(), "the view is still held");
         assert!(wait_dead(&pid), "{pid} outlived its tab");
+    }
+
+    /// S3: a program that ignores SIGTERM (and leaves it ignored for its
+    /// children) never hangs the app: dropping its view returns at once,
+    /// and the program and what it started are killed shortly after.
+    #[gpui_kit::test]
+    fn a_program_ignoring_sigterm_is_killed_without_blocking(cx: &mut TestAppContext) {
+        use std::sync::atomic::Ordering;
+        let dir = crate::TestDir::new();
+        let file = dir.0.join("pids");
+        let view = open(cx, deaf("deaf", &file));
+        settle(&view, cx, "the page", |v| v.url().is_some());
+        let pids = pids_in(&file);
+        assert!(pids.iter().all(|pid| alive(pid)));
+        let done = watchdog(pids.clone(), Duration::from_secs(10));
+        let started = std::time::Instant::now();
+        drop(view);
+        cx.update(|_| {});
+        let elapsed = started.elapsed();
+        done.store(true, Ordering::SeqCst);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "the drop blocked {elapsed:?}"
+        );
+        for pid in &pids {
+            assert!(wait_dead(pid), "{pid} survived its view");
+        }
+    }
+
+    /// The spawn path leaves SIGTERM at its default: a plain program stops
+    /// on it (what `TIED`'s watcher sends when the tab closes).
+    #[gpui_kit::test]
+    fn the_program_starts_with_sigterm_at_its_default(cx: &mut TestAppContext) {
+        let dir = crate::TestDir::new();
+        let pid = dir.0.join("pid");
+        let script = format!(
+            "echo $$ > \"$0\"; printf '%s\\n' '{}'; exec sleep 600",
+            ready("http://127.0.0.1:4321/")
+        );
+        let view = open(cx, sh("plain", &script, &pid));
+        settle(&view, cx, "the page", |v| v.url().is_some());
+        let pid = pid_in(&pid);
+        std::process::Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap();
+        assert!(wait_dead(&pid), "{pid} ignored SIGTERM");
+        drop(view);
     }
 
     /// S3: a web app `webApps` no longer names fails instead of running.

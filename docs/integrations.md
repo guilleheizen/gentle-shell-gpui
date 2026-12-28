@@ -777,7 +777,7 @@ Lifecycle (`WebAppView`, the same pattern as `TowerView`): opening the tab start
 
 - Extra keys are ignored; any other line is skipped. Only `http://127.0.0.1:<port>/…`, `http://localhost:<port>/…` or `http://[::1]:<port>/…` is shown (the loopback-only rule): any other URL is refused, the program is stopped and the tab fails naming the refused URL. After the ready line both pipes keep being read in the background so the program never blocks on them.
 - States: Starting (a spinner with the title), Ready (the page in the system web view), Failed (the program's last stderr lines, or "It exited without a URL.", with **Try again**, which starts it again). Shown, hidden and covered as Tower is in `sync_web_views`: a hidden tab drops the page, a screen over it only conceals it.
-- The program stops when its tab closes, when its view is dropped and when the app quits.
+- The program stops when its tab closes, when its view is dropped and when the app quits: its input closes and the wrapper sends it SIGTERM; one still running after 2 s (it ignores SIGTERM) is killed with SIGKILL together with its process group (the wrapper runs in a group of its own, so what the program started goes too). Closing a tab never waits for this (it runs on a thread of its own); quitting waits for it, at most those 2 s and the kill. Tower's server is stopped the same way. Being an asynchronous list of a non-interactive `sh`, the program starts with SIGINT and SIGQUIT ignored (POSIX); SIGTERM and SIGHUP are at their default.
 - The tab is saved with the workspace with the web app's id as its pane `path`; it is restored from it only while `webApps` still names that id (otherwise it is left out, without a notice).
 
 ## `/` commands and native screens

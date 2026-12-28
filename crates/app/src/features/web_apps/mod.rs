@@ -202,21 +202,23 @@ fn serve(config: &WebAppConfig) -> Result<(Server, String), Failure> {
     let (tail, ended) = follow_stderr(stderr);
     let mut stdout = BufReader::new(stdout);
     let mut line = Vec::new();
-    let mut server = Server { child, stdin };
+    let server = Server::new(child, stdin);
     while matches!(stdout.read_until(b'\n', &mut line), Ok(n) if n > 0) {
         match core::ready_line(&String::from_utf8_lossy(&line)) {
             Some(ReadyLine::Url(url)) => {
                 drain(stdout);
                 return Ok((server, url));
             }
-            // Never shown; dropping the server stops it.
-            Some(ReadyLine::Refused(url)) => return Err(Failure::Refused(url)),
+            // Never shown.
+            Some(ReadyLine::Refused(url)) => {
+                server.stop();
+                return Err(Failure::Refused(url));
+            }
             None => line.clear(),
         }
     }
     // It ended without a page: say why, from its error output.
-    server.stdin.take();
-    let _ = server.child.wait();
+    server.stop();
     let _ = ended.recv_timeout(STDERR_WAIT);
     let why = tail
         .lock()
@@ -253,8 +255,12 @@ impl Focusable for WebAppView {
 impl WebAppView {
     /// The tab of web app `id`, started at once.
     pub fn new(id: String, cx: &mut Context<Self>) -> Self {
+        // Quitting waits for the program (at most its grace), as the thread
+        // a drop starts would die with the app.
         let quit = cx.on_app_quit(|this, _| {
-            this.server.take();
+            if let Some(server) = this.server.take() {
+                server.stop();
+            }
             async {}
         });
         let title = config(&id, cx).map_or_else(|| id.clone(), |config| config.title);
