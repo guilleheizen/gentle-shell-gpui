@@ -4462,6 +4462,7 @@
   "agents_dock.empty": "Open an agent tab to see its helpers.",
   "extension_panel.hide": "Hide panel",
   "extension_panel.empty": "This panel has nothing to show.",
+  "extension_panel.page_refused": "This page can't be shown: panels only open http pages on this computer (127.0.0.1, localhost or [::1]).",
   "panel_providers.state.starting": "Starting…",
   "panel_providers.state.running": "Running",
   "panel_providers.state.restarting": "Stopped; starting again…",

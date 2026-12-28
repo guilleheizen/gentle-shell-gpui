@@ -121,10 +121,15 @@ type Popups = async_channel::Sender<String>;
 /// Where Esc a page didn't use goes ([`ESCAPE_SCRIPT`]): its card.
 type Escapes = async_channel::Sender<()>;
 
+/// Decides each navigation of a page's frames (a link, a redirect, a form):
+/// true lets it happen. See [`WebSurface::guard_navigation`].
+pub type NavigationGuard = Rc<dyn Fn(&str) -> bool>;
+
 /// What a page tells its browser card, when the card listens.
 struct Relays {
     popups: Option<Popups>,
     escapes: Option<Escapes>,
+    navigation: Option<NavigationGuard>,
 }
 
 /// Host input only. Never exposed to `relay`, `isolate` or page automation.
@@ -206,6 +211,11 @@ const ESCAPE_MESSAGE: &str = "gentle:escape";
 /// denies them), and Esc the page didn't use. Any page could post that
 /// message itself; all it can do is restore its own card.
 fn relay<'a>(builder: wry::WebViewBuilder<'a>, relays: Relays) -> wry::WebViewBuilder<'a> {
+    // A sandbox's own rule, set after, replaces this one.
+    let builder = match relays.navigation {
+        Some(allow) => builder.with_navigation_handler(move |url| allow(&url)),
+        None => builder,
+    };
     let builder = match relays.popups {
         Some(popups) => builder.with_new_window_req_handler(move |url, _| {
             if url.starts_with("http://") || url.starts_with("https://") {

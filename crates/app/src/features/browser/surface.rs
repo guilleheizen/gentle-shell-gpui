@@ -84,6 +84,8 @@ pub struct WebSurface {
     popups: Option<super::Popups>,
     /// Where Esc the page didn't use goes; see [`Self::relay_escape`].
     escapes: Option<super::Escapes>,
+    /// Which navigations happen; see [`Self::guard_navigation`].
+    navigation: Option<super::NavigationGuard>,
     #[cfg(target_os = "macos")]
     pub(super) pane_leader: super::PaneLeaderSlot,
 }
@@ -121,9 +123,30 @@ impl WebSurface {
             _window_moves: None,
             popups: None,
             escapes: None,
+            navigation: None,
             #[cfg(target_os = "macos")]
             pane_leader: Default::default(),
         }
+    }
+
+    /// What the native view's navigation handler answers for `url`, for
+    /// tests: none without a guard.
+    #[cfg(test)]
+    pub(crate) fn request_navigation(&self, url: &str) -> Option<bool> {
+        self.navigation.as_ref().map(|allow| allow(url))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_hidden(&self) -> bool {
+        self.hidden
+    }
+
+    /// Ask `allow` before each navigation of the page's frames (the first
+    /// load, links, redirects, forms): false cancels it, so the page stays
+    /// where it was. A docked panel's page keeps to its own origin this way.
+    /// Takes effect on the next native view; a sandbox's rule replaces it.
+    pub fn guard_navigation(&mut self, allow: super::NavigationGuard) {
+        self.navigation = Some(allow);
     }
 
     /// Send what the page asks to open in a new window (`target="_blank"`,
@@ -417,6 +440,7 @@ impl WebSurface {
         let relays = super::Relays {
             popups: self.popups.clone(),
             escapes: self.escapes.clone(),
+            navigation: self.navigation.clone(),
         };
         let background = page_background();
         let handle = window.window_handle();

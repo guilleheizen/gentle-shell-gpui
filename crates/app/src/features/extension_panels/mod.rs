@@ -3,15 +3,24 @@
 //! provider's (`features/panel_providers`), drawn in the right sidebar like
 //! the Agents panel. The session or the providers own the data; this view
 //! follows the one the workspace hands it and draws the frame and body.
+//!
+//! A `kind: "page"` panel is a local page in a web view filling the body
+//! (`browser::WebSurface`). It is the dock's own: no browser card, so the
+//! `browser` tool and `gentle-browser` never list or reach it; its data
+//! lives in a private store no other page shares; it keeps to its own
+//! origin, and links elsewhere go to the app's browser ([`OpenWeb`]).
 
+use std::rc::Rc;
 use std::sync::Arc;
 
-use gentle_core::extension_panel::{Action, Body, Item, Panel, Tone};
+use gentle_core::browser::Profile;
+use gentle_core::extension_panel::{Action, Body, Item, Navigation, Panel, Tone, navigation};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::features::browser::WebSurface;
 use crate::features::panel_providers::{Providers, State};
 use crate::features::session::SessionView;
 use crate::shared::button::ActionButton;
@@ -19,6 +28,11 @@ use crate::shared::{language, ui};
 
 /// The panel's close button was pressed.
 pub struct Close;
+
+/// The panel's page went for another site (a link, a redirect, a new
+/// window): it opens in the app's browser, never in the panel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenWeb(pub String);
 
 /// A docked panel: a provider's or the shown tab's agent's, by id. The two
 /// are separate namespaces.
@@ -83,14 +97,41 @@ enum Origin {
     },
 }
 
-#[derive(Default)]
+/// A page panel's web view, for the URL its panel names.
+struct PageView {
+    /// The URL as the panel names it: a new one starts a new page.
+    url: String,
+    surface: Entity<WebSurface>,
+    /// Hands what the page leaves for to [`OpenWeb`].
+    _leaving: Task<()>,
+}
+
 pub struct ExtensionPanelDock {
     id: String,
     source: Option<Source>,
     _observe: Option<Subscription>,
+    page: Option<PageView>,
+    /// The dock is on screen (see [`Self::set_shown`]).
+    shown: bool,
+    /// Something is drawn over it.
+    covered: bool,
+}
+
+impl Default for ExtensionPanelDock {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            source: None,
+            _observe: None,
+            page: None,
+            shown: true,
+            covered: false,
+        }
+    }
 }
 
 impl EventEmitter<Close> for ExtensionPanelDock {}
+impl EventEmitter<OpenWeb> for ExtensionPanelDock {}
 
 impl ExtensionPanelDock {
     pub fn new(id: String) -> Self {
@@ -98,6 +139,93 @@ impl ExtensionPanelDock {
             id,
             ..Default::default()
         }
+    }
+
+    /// Where the dock is: `shown` while the right sidebar draws it,
+    /// `covered` while a screen, dialog, popover or toast is over it. A
+    /// page's web view is native and draws above everything, so it hides
+    /// while covered and ends (its web process too) while not shown; shown
+    /// again, it loads its panel's URL afresh.
+    pub fn set_shown(&mut self, shown: bool, covered: bool, cx: &mut Context<Self>) {
+        if (self.shown, self.covered) == (shown, covered) {
+            return;
+        }
+        (self.shown, self.covered) = (shown, covered);
+        if let Some(page) = &self.page {
+            Self::place_page(&page.surface, shown, covered, cx);
+        }
+    }
+
+    fn place_page(surface: &Entity<WebSurface>, shown: bool, covered: bool, cx: &mut App) {
+        surface.update(cx, |surface, cx| {
+            if shown {
+                surface.show(cx);
+                surface.set_covered(covered, cx);
+            } else {
+                surface.hide(cx);
+            }
+        });
+    }
+
+    /// The web view for `url`, made when the panel names another URL (or
+    /// none was). A page of another kind or none drops it.
+    fn sync_page(
+        &mut self,
+        url: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<WebSurface>> {
+        let Some(url) = url else {
+            self.page = None;
+            return None;
+        };
+        if let Some(page) = self.page.as_ref().filter(|page| page.url == url) {
+            return Some(page.surface.clone());
+        }
+        let (leaving, left) = async_channel::unbounded::<String>();
+        let origin = url.to_string();
+        let guard: crate::features::browser::NavigationGuard = {
+            let leaving = leaving.clone();
+            Rc::new(move |target: &str| match navigation(&origin, target) {
+                Navigation::Stay => true,
+                Navigation::Leave(target) => {
+                    let _ = leaving.try_send(target);
+                    false
+                }
+                Navigation::Block => false,
+            })
+        };
+        let surface = cx.new(|cx| {
+            let mut surface = WebSurface::new(url.to_string(), None);
+            surface.set_profile(Profile::Private, cx);
+            surface.guard_navigation(guard);
+            // New windows (`target="_blank"`, `window.open`) come here too.
+            surface.follow_popups(leaving);
+            surface
+        });
+        Self::place_page(&surface, self.shown, self.covered, cx);
+        let origin = url.to_string();
+        let weak_surface = surface.downgrade();
+        let task = cx.spawn(async move |this, cx| {
+            while let Ok(target) = left.recv().await {
+                let gone = this.update(cx, |_, cx| match navigation(&origin, &target) {
+                    // A new window on the page's own origin opens in place.
+                    Navigation::Stay => {
+                        let _ = weak_surface.update(cx, |surface, cx| surface.load(target, cx));
+                    }
+                    Navigation::Leave(target) => cx.emit(OpenWeb(target)),
+                    Navigation::Block => {}
+                });
+                if gone.is_err() {
+                    return;
+                }
+            }
+        });
+        self.page = Some(PageView {
+            url: url.to_string(),
+            surface: surface.clone(),
+            _leaving: task,
+        });
+        Some(surface)
     }
 
     /// Show panel `id` of `session`, redrawn as the session changes.
@@ -266,7 +394,9 @@ impl ExtensionPanelDock {
     }
 
     fn render_sections(&self, panel: &Panel, origin: &Origin, cx: &App) -> Vec<AnyElement> {
-        let Body::Items(sections) = &panel.body;
+        let Body::Items(sections) = &panel.body else {
+            return Vec::new();
+        };
         sections
             .iter()
             .enumerate()
@@ -286,6 +416,20 @@ impl ExtensionPanelDock {
                     .into_any_element()
             })
             .collect()
+    }
+
+    /// A page panel whose URL was refused: why nothing loads.
+    fn render_refused(cx: &App) -> AnyElement {
+        div()
+            .debug_selector(|| "extension-panel-page-refused".into())
+            .px_3()
+            .py_2()
+            .rounded_lg()
+            .bg(ui::surface())
+            .text_sm()
+            .text_color(ui::danger())
+            .child(language::text(cx, "extension_panel.page_refused"))
+            .into_any_element()
     }
 
     /// A provider that isn't running: what it is doing, and for a failed
@@ -351,6 +495,14 @@ impl Render for ExtensionPanelDock {
                 None,
             ),
         };
+        let running = state.as_ref().is_none_or(|state| *state == State::Running);
+        // A page shows while its provider runs: one that is starting again
+        // names a server that is gone, and its next line names the new one.
+        let page = match panel.as_ref().map(|panel| &panel.body) {
+            Some(Body::Page { url }) if running => Some(url.as_deref()),
+            _ => None,
+        };
+        let surface = self.sync_page(page.flatten(), cx);
         let mut blocks = Vec::new();
         if let Some(state) = &state {
             blocks.extend(Self::render_state(state, cx));
@@ -358,11 +510,23 @@ impl Render for ExtensionPanelDock {
         if let (Some(shown), Some(panel)) = (&shown, &panel) {
             blocks.extend(self.render_sections(panel, &shown.origin, cx));
         }
-        let empty = panel.as_ref().is_none_or(|panel| {
-            let Body::Items(sections) = &panel.body;
-            sections.iter().all(|section| section.items.is_empty())
-        });
-        let body = if empty && state.as_ref().is_none_or(|state| *state == State::Running) {
+        if page == Some(None) {
+            blocks.push(Self::render_refused(cx));
+        }
+        let empty = page.is_none()
+            && panel.as_ref().is_none_or(|panel| match &panel.body {
+                Body::Items(sections) => sections.iter().all(|section| section.items.is_empty()),
+                Body::Page { .. } => false,
+            });
+        let body = if let Some(surface) = surface {
+            div()
+                .debug_selector(|| "extension-panel-page".into())
+                .flex_1()
+                .min_h_0()
+                .size_full()
+                .child(surface)
+                .into_any_element()
+        } else if empty && running {
             v_flex()
                 .pt_10()
                 .px_4()
@@ -441,5 +605,174 @@ impl Render for ExtensionPanelDock {
                     ),
             )
             .child(div().flex_1().min_h_0().flex().flex_col().child(body))
+    }
+}
+
+/// A page panel in the dock, from a real provider (a tiny `sh` program).
+#[cfg(all(test, unix))]
+mod tests {
+    use std::cell::RefCell;
+    use std::path::Path;
+
+    use gentle_core::browser::Profile;
+    use gentle_core::extension_panel::Body;
+    use gentle_core::panel_provider::ProviderConfig;
+    use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+
+    use super::{ExtensionPanelDock, OpenWeb, Rc, WebSurface};
+    use crate::features::panel_providers::Providers;
+    use crate::features::panel_providers::tests::{page_line, panel_line, settle, sh, start};
+
+    const PAGE: &str = "http://127.0.0.1:8123/#t=abc";
+
+    fn drawn(cx: &mut VisualTestContext, selector: &'static str) -> bool {
+        cx.run_until_parked();
+        cx.debug_bounds(selector).is_some()
+    }
+
+    /// A provider that prints `first`, then `then` once `$0` exists.
+    fn switching(first: &str, then: &str, flag: &Path) -> ProviderConfig {
+        let script = format!(
+            "printf '%s\\n' '{first}'; while [ ! -e \"$0\" ]; do sleep 0.02; done; \
+             printf '%s\\n' '{then}'; exec sleep 600"
+        );
+        sh("p", &script, flag)
+    }
+
+    /// The dock in a window of its own, following provider `p`'s first panel.
+    fn docked(
+        config: ProviderConfig,
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<Providers>,
+        Entity<ExtensionPanelDock>,
+        &mut VisualTestContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let providers = start(cx, vec![config]);
+        settle(&providers, cx, "the panel", |p| {
+            p.list()[0].panel().is_some()
+        });
+        let (dock, cx) = cx.add_window_view(|_, _| ExtensionPanelDock::new("p".into()));
+        dock.update(cx, |dock, cx| {
+            dock.follow_provider(providers.clone(), "p", cx)
+        });
+        (providers, dock, cx)
+    }
+
+    fn surface(
+        dock: &Entity<ExtensionPanelDock>,
+        cx: &mut VisualTestContext,
+    ) -> Entity<WebSurface> {
+        dock.read_with(cx, |dock, _| {
+            dock.page.as_ref().map(|page| page.surface.clone())
+        })
+        .expect("a page")
+    }
+
+    /// P2: a page fills the body instead of item cards, in a private store;
+    /// the provider's next items line replaces it (and drops the page).
+    #[gpui_kit::test]
+    fn a_page_panel_shows_its_page_until_items_replace_it(cx: &mut TestAppContext) {
+        let dir = crate::TestDir::new();
+        let flag = dir.0.join("next");
+        let config = switching(
+            &page_line(PAGE, false),
+            &panel_line("items", "close:hml"),
+            &flag,
+        );
+        let (providers, dock, cx) = docked(config, cx);
+        assert!(drawn(cx, "extension-panel-page"));
+        assert!(!drawn(cx, "extension-panel-action-0-0-0"));
+        assert!(!drawn(cx, "extension-panel-page-refused"));
+        let page = surface(&dock, cx);
+        page.read_with(cx, |page, _| assert_eq!(page.profile(), &Profile::Private));
+        std::fs::write(&flag, "").unwrap();
+        settle(&providers, cx, "the items", |p| {
+            matches!(p.list()[0].panel().unwrap().body, Body::Items(_))
+        });
+        assert!(drawn(cx, "extension-panel-action-0-0-0"));
+        assert!(!drawn(cx, "extension-panel-page"));
+        assert!(dock.read_with(cx, |dock, _| dock.page.is_none()));
+        providers.update(cx, |p, _| p.quit());
+    }
+
+    /// P2: a refused URL shows a short error and no web view at all.
+    #[gpui_kit::test]
+    fn a_refused_page_says_so_and_loads_nothing(cx: &mut TestAppContext) {
+        let dir = crate::TestDir::new();
+        let config = switching(&page_line("http://127.0.0.1.evil.com/", false), "", &dir.0);
+        let (providers, dock, cx) = docked(config, cx);
+        assert!(drawn(cx, "extension-panel-page-refused"));
+        assert!(!drawn(cx, "extension-panel-page"));
+        assert!(dock.read_with(cx, |dock, _| dock.page.is_none()));
+        providers.update(cx, |p, _| p.quit());
+    }
+
+    /// P2: the page keeps to its origin; another site's link or new window
+    /// goes to the app's browser, anything else nowhere.
+    #[gpui_kit::test]
+    fn the_page_keeps_to_its_origin(cx: &mut TestAppContext) {
+        let dir = crate::TestDir::new();
+        let (providers, dock, cx) = docked(switching(&page_line(PAGE, false), "", &dir.0), cx);
+        assert!(drawn(cx, "extension-panel-page"));
+        let opened = Rc::new(RefCell::new(Vec::<String>::new()));
+        let _listen = cx.update(|_, cx| {
+            let opened = opened.clone();
+            cx.subscribe(&dock, move |_, OpenWeb(url): &OpenWeb, _| {
+                opened.borrow_mut().push(url.clone());
+            })
+        });
+        let page = surface(&dock, cx);
+        for (url, allowed) in [
+            ("http://127.0.0.1:8123/api/estado", true),
+            ("http://127.0.0.1:8123/#t=other", true),
+            ("about:blank", true),
+            ("https://example.com/docs", false),
+            ("http://127.0.0.1:9999/", false),
+            ("file:///etc/passwd", false),
+            ("javascript:alert(1)", false),
+        ] {
+            let answer = page.read_with(cx, |page, _| page.request_navigation(url));
+            assert_eq!(answer, Some(allowed), "{url}");
+        }
+        page.read_with(cx, |page, _| {
+            page.request_popup("http://localhost:3000/");
+            page.request_popup("http://127.0.0.1:8123/other");
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            *opened.borrow(),
+            [
+                "https://example.com/docs",
+                "http://127.0.0.1:9999/",
+                "http://localhost:3000/"
+            ]
+        );
+        providers.update(cx, |p, _| p.quit());
+    }
+
+    /// The web view ends while the dock is off screen and hides while
+    /// something covers it.
+    #[gpui_kit::test]
+    fn the_page_follows_where_the_dock_is(cx: &mut TestAppContext) {
+        let dir = crate::TestDir::new();
+        let (providers, dock, cx) = docked(switching(&page_line(PAGE, false), "", &dir.0), cx);
+        assert!(drawn(cx, "extension-panel-page"));
+        let page = surface(&dock, cx);
+        let state = |cx: &mut VisualTestContext| {
+            page.read_with(cx, |page, _| (page.is_hidden(), page.is_covered()))
+        };
+        assert_eq!(state(cx), (false, false));
+        dock.update(cx, |dock, cx| dock.set_shown(true, true, cx));
+        assert_eq!(state(cx), (false, true));
+        dock.update(cx, |dock, cx| dock.set_shown(false, false, cx));
+        assert!(state(cx).0);
+        dock.update(cx, |dock, cx| dock.set_shown(true, false, cx));
+        assert_eq!(state(cx), (false, false));
+        providers.update(cx, |p, _| p.quit());
     }
 }

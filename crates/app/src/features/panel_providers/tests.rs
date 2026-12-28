@@ -162,7 +162,15 @@ mod running {
     use gentle_core::panel_provider::{LINE_MAX, ProviderConfig};
     use gpui_kit::{Entity, TestAppContext};
 
-    use super::super::{Providers, State};
+    use super::super::{Attention, Providers, State};
+
+    pub(crate) fn page_line(url: &str, attention: bool) -> String {
+        serde_json::json!({
+            "type": "panel", "schema": "gentle-shell.panel/v1", "kind": "page",
+            "title": "runeguard", "url": url, "attention": attention,
+        })
+        .to_string()
+    }
 
     pub(crate) fn panel_line(title: &str, action_id: &str) -> String {
         serde_json::json!({
@@ -325,12 +333,104 @@ mod running {
             p.list()[0].accepts_actions()
         });
         let panel = providers.read_with(cx, |p, _| p.list()[0].panel().unwrap());
-        let Body::Items(sections) = &panel.body;
+        let Body::Items(sections) = &panel.body else {
+            panic!("a page")
+        };
         let id = sections[0].items[0].actions[0].id.clone().unwrap();
         assert!(providers.update(cx, |p, _| p.send_action("p", &id)));
         assert!(!providers.update(cx, |p, _| p.send_action("nobody", &id)));
         let expected = "{\"type\":\"action\",\"id\":\"open:hml\"}\n";
         wait_for_file(&out, expected);
+        providers.update(cx, |p, _| p.quit());
+    }
+
+    /// P8: every provider is told the app shows pages isolated, so it may
+    /// move its prompts into its page.
+    #[gpui_kit::test]
+    fn a_provider_is_told_pages_are_isolated(cx: &mut TestAppContext) {
+        let dir = crate::TestDir::new();
+        let out = dir.0.join("env");
+        let script = "printf '%s' \"$GENTLE_SHELL_PANEL_PAGE\" > \"$0\"; exec sleep 600";
+        let providers = start(cx, vec![sh("p", script, &out)]);
+        // It prints no panel: run the app until it wrote the file.
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if std::fs::read_to_string(&out).is_ok_and(|text| !text.is_empty()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "isolated");
+        providers.update(cx, |p, _| p.quit());
+    }
+
+    /// P2: a provider switches between items and page lines; the latest
+    /// line is the panel.
+    #[gpui_kit::test]
+    fn the_latest_line_wins_between_items_and_page(cx: &mut TestAppContext) {
+        let dir = crate::TestDir::new();
+        for (lines, page) in [
+            (
+                [
+                    panel_line("a", "x"),
+                    page_line("http://127.0.0.1:1/", false),
+                ],
+                true,
+            ),
+            (
+                [
+                    page_line("http://127.0.0.1:1/", false),
+                    panel_line("a", "x"),
+                ],
+                false,
+            ),
+        ] {
+            let script = format!("printf '%s\\n' '{}' '{}'; exit 0", lines[0], lines[1]);
+            let providers = start(cx, vec![sh("p", &script, &dir.0)]);
+            settle(&providers, cx, "the exit", |p| {
+                p.list()[0].state() == &State::Restarting
+            });
+            let panel = providers.read_with(cx, |p, _| p.list()[0].panel().unwrap());
+            assert_eq!(matches!(panel.body, Body::Page { .. }), page, "{lines:?}");
+            providers.update(cx, |p, _| p.quit());
+        }
+    }
+
+    /// P7: a page asking for attention is announced once each time it
+    /// starts asking, and the provider says it asks while it does.
+    #[gpui_kit::test]
+    fn attention_is_announced_when_a_page_starts_asking(cx: &mut TestAppContext) {
+        let dir = crate::TestDir::new();
+        let url = "http://127.0.0.1:1/";
+        let lines = [
+            page_line(url, false),
+            page_line(url, true),
+            page_line(url, true),
+            panel_line("items", "x"),
+            page_line(url, true),
+            page_line(url, false),
+            page_line(url, true),
+        ];
+        let quoted: Vec<_> = lines.iter().map(|line| format!("'{line}'")).collect();
+        let script = format!("printf '%s\\n' {}; exec sleep 600", quoted.join(" "));
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let providers = start(cx, vec![sh("p", &script, &dir.0)]);
+        let _listen = cx.update(|cx| {
+            let seen = seen.clone();
+            cx.subscribe(&providers, move |_, event: &Attention, _| {
+                seen.borrow_mut().push(event.0.clone());
+            })
+        });
+        settle(&providers, cx, "three announcements", |_| {
+            seen.borrow().len() >= 3
+        });
+        assert!(providers.read_with(cx, |p, _| p.list()[0].asks_attention()));
+        // Nothing more comes.
+        for _ in 0..20 {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(*seen.borrow(), ["p", "p", "p"]);
         providers.update(cx, |p, _| p.quit());
     }
 

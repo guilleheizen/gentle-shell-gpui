@@ -354,6 +354,15 @@ impl Workspace {
                         }
                     },
                 );
+                // A page panel's link to another site opens in a card.
+                cx.subscribe_in(
+                    &dock,
+                    window,
+                    |this, _, event: &extension_panels::OpenWeb, window, cx| {
+                        this.open_web(event.0.clone(), None, true, window, cx);
+                    },
+                )
+                .detach();
                 self.extension_panel = Some((panel, dock, subscription));
             }
         }
@@ -364,6 +373,47 @@ impl Workspace {
             cx.notify();
         } else {
             self.toggle_sidebar(window, cx);
+        }
+    }
+
+    /// Dock a provider's panel when its page starts asking to be seen, while
+    /// any provider runs (see [`Self::provider_attention`]).
+    pub(super) fn follow_provider_attention(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Subscription> {
+        let providers = crate::features::panel_providers::providers(cx)?;
+        Some(cx.subscribe_in(
+            &providers,
+            window,
+            |this, _, event: &crate::features::panel_providers::Attention, window, cx| {
+                this.provider_attention(&event.0, window, cx)
+            },
+        ))
+    }
+
+    /// Provider `id`'s page started asking to be seen (a prompt waits in
+    /// it): the active window docks its panel, and with no window active
+    /// every window does and the app comes forward. A window under a screen
+    /// leaves it closed; its rail icon carries a dot meanwhile (see
+    /// `extension_button`).
+    pub(super) fn provider_attention(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let none_active = cx.active_window().is_none();
+        if (!none_active && !window.is_window_active()) || self.overlay.is_some() {
+            cx.notify();
+            return;
+        }
+        let panel = PanelRef::Provider(id.to_string());
+        if !(self.sidebar_visible && self.extension_panel_ref() == Some(&panel)) {
+            self.toggle_extension_panel(panel, window, cx);
+        }
+        if none_active {
+            cx.activate(true);
         }
     }
 
@@ -1083,6 +1133,13 @@ impl Workspace {
             PanelRef::Provider(id) => format!("panel-provider-{id}"),
             PanelRef::Session(id) => format!("extension-panel-{id}"),
         };
+        // A provider's page asking to be seen, with its panel not open here.
+        let asks = match &panel {
+            PanelRef::Provider(id) => crate::features::panel_providers::providers(cx)
+                .is_some_and(|p| p.read(cx).get(id).is_some_and(|p| p.asks_attention())),
+            PanelRef::Session(_) => false,
+        };
+        let mark = (asks && !selected).then(|| format!("panel-provider-attention-{}", panel.id()));
         let key = panel.key();
         let menu_panel = panel.clone();
         let drag = ExtensionDrag(key.clone(), title.clone());
@@ -1094,6 +1151,7 @@ impl Workspace {
             .aria_toggled(selected.into())
             .size(rems(34. / 16.))
             .flex_none()
+            .relative()
             .items_center()
             .justify_center()
             .rounded_md()
@@ -1124,6 +1182,19 @@ impl Workspace {
                 this.drop_rail_extension(&drag.0, &key, cx);
             }))
             .child(icon)
+            // Amber, as a tab whose agent needs you.
+            .when_some(mark, |d, mark| {
+                d.child(
+                    div()
+                        .debug_selector(move || mark)
+                        .absolute()
+                        .top(rems(5. / 16.))
+                        .right(rems(5. / 16.))
+                        .size(rems(7. / 16.))
+                        .rounded_full()
+                        .bg(ui::warning()),
+                )
+            })
             .test_support()
             .into_any_element()
     }
@@ -2392,6 +2463,11 @@ mod extension_panel_tests {
             ));
             crate::features::files::init(cx);
             crate::app::integration::attach_sidebar(&workspace, window, cx);
+            // What `Workspace::new` follows; the test workspace skips it.
+            workspace.update(cx, |ws, cx| {
+                let attention = Workspace::follow_provider_attention(window, cx);
+                ws._lifecycle.extend(attention);
+            });
             if agent {
                 workspace.update(cx, |ws, cx| ws.open_agent_tab(root, window, cx));
             }
@@ -2524,6 +2600,56 @@ mod extension_panel_tests {
             &out,
             "{\"type\":\"action\",\"id\":\"close:hml\"}\n",
         );
+        stop(&providers, &mut cx);
+    }
+
+    /// P7: a provider's page that starts asking to be seen docks its panel;
+    /// closed while it still asks, its rail icon carries a dot. P2: a page
+    /// the panel leaves for opens in a browser card.
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_page_asking_for_attention_docks_its_panel(cx: &mut TestAppContext) {
+        let line = |attention: bool| {
+            json!({"type": "panel", "schema": "gentle-shell.panel/v1", "kind": "page",
+                "title": "runeguard", "url": "http://127.0.0.1:9/#t=x",
+                "attention": attention})
+            .to_string()
+        };
+        let files = crate::TestDir::new();
+        let flag = files.0.join("ask");
+        let script = format!(
+            "printf '%s\\n' '{}'; while [ ! -e \"$0\" ]; do sleep 0.02; done; \
+             printf '%s\\n' '{}'; exec cat >/dev/null",
+            line(false),
+            line(true)
+        );
+        let config = crate::features::panel_providers::tests::sh("rune", &script, &flag);
+        let (workspace, providers, mut cx, _dir) = with_providers(cx, vec![config], false);
+        until_drawn(&mut cx, "panel-provider-rune");
+        assert!(!drawn(&mut cx, "extension-panel-dock"), "not asking yet");
+        std::fs::write(&flag, "").unwrap();
+        until_drawn(&mut cx, "extension-panel-page");
+        assert!(
+            !drawn(&mut cx, "panel-provider-attention-rune"),
+            "open: no dot"
+        );
+        click(&workspace, &mut cx, "panel-provider-rune");
+        assert!(!drawn(&mut cx, "extension-panel-dock"), "closing holds");
+        assert!(drawn(&mut cx, "panel-provider-attention-rune"));
+        click(&workspace, &mut cx, "panel-provider-rune");
+        let dock = workspace
+            .read_with(&cx, |ws, _| {
+                ws.extension_panel.as_ref().map(|(_, d, _)| d.clone())
+            })
+            .expect("docked");
+        let cards = workspace.read_with(&cx, |ws, _| ws.stages.len());
+        dock.update(&mut cx, |_, cx| {
+            cx.emit(crate::features::extension_panels::OpenWeb(
+                "https://example.com/".into(),
+            ))
+        });
+        cx.run_until_parked();
+        assert_eq!(workspace.read_with(&cx, |ws, _| ws.stages.len()), cards + 1);
         stop(&providers, &mut cx);
     }
 

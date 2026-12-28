@@ -450,6 +450,16 @@ impl Render for Workspace {
                 || active_overlay.is_some_and(|kind| kind != responsive::Auxiliary::Devices);
             panel.set_covered(concealed, cx);
         });
+        // A page panel's web view draws above everything: it ends while the
+        // dock is off screen and hides while something is drawn over it.
+        if let Some((_, dock, _)) = &self.extension_panel {
+            let shown = files_sidebar.is_some() || floating_sidebar.is_some();
+            let covered = pages_covered
+                || maximized_id.is_some()
+                || active_overlay.is_some_and(|kind| kind != responsive::Auxiliary::Right);
+            dock.clone()
+                .update(cx, |dock, cx| dock.set_shown(shown, covered, cx));
+        }
         let workspace = cx.entity().downgrade();
         self.sync_web_views(
             pages_covered || active_overlay.is_some() || maximized_id.is_some(),

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use gentle_core::extension_panel::{Panel, parse_provider_line};
+use gentle_core::extension_panel::{PAGE_ENV, PAGE_ENV_VALUE, Panel, parse_provider_line};
 use gentle_core::panel_provider::{self as core, ProviderConfig};
 
 /// The longest stderr line read whole; a longer one is skipped.
@@ -51,6 +51,8 @@ impl Process {
         command
             .args(args)
             .env("PATH", pi_rpc::child_path())
+            // It may put what it asks the user in its page: no agent reaches it.
+            .env(PAGE_ENV, PAGE_ENV_VALUE)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

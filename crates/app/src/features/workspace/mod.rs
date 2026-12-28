@@ -960,6 +960,9 @@ impl Workspace {
                 cx.notify();
             }
         }));
+        // A panel provider's page that starts asking to be seen docks its
+        // panel here.
+        lifecycle.extend(Self::follow_provider_attention(window, cx));
         let mut this = Self {
             current: saved.current.min(spaces.len().saturating_sub(1)),
             spaces,

@@ -106,7 +106,18 @@ impl Provider {
     pub fn accepts_actions(&self) -> bool {
         self.state == State::Running && self.process.is_some()
     }
+
+    /// Its page asks to be seen (`"attention": true`): a prompt waits in it.
+    /// Only while it runs: the page of one that exited is gone.
+    pub fn asks_attention(&self) -> bool {
+        self.state == State::Running && self.panel.as_ref().is_some_and(|panel| panel.attention)
+    }
 }
+
+/// Provider `.0`'s page started asking to be seen: the window opens its
+/// docked panel, or marks its rail icon.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Attention(pub String);
 
 pub struct Providers {
     list: Vec<Provider>,
@@ -116,6 +127,8 @@ pub struct Providers {
     quit_flag: Arc<AtomicBool>,
     _quit: Subscription,
 }
+
+impl EventEmitter<Attention> for Providers {}
 
 struct ProvidersGlobal(Entity<Providers>);
 
@@ -271,16 +284,22 @@ impl Providers {
                 let titled = provider.panel.as_ref().map(|old| &old.title) != Some(&panel.title);
                 let changed = provider.panel.as_deref() != Some(&panel);
                 let started = provider.state != State::Running;
+                let asked = provider.asks_attention();
                 provider.state = State::Running;
                 if changed {
                     provider.panel = Some(Rc::new(panel));
                 }
+                let asks = provider.asks_attention();
                 if changed || started {
                     cx.notify();
                 }
-                // The rail of every window names it by its title.
-                if titled || started {
+                // The rail of every window names it by its title, and marks
+                // it while its page asks to be seen.
+                if titled || started || asked != asks {
                     cx.refresh_windows();
+                }
+                if asks && !asked {
+                    cx.emit(Attention(provider.config.id.clone()));
                 }
             }
             Event::Stderr(line) => {

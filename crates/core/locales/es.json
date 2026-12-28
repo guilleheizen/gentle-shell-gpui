@@ -4462,6 +4462,7 @@
   "agents_dock.empty": "Abre una pestaña de agente para ver sus ayudantes.",
   "extension_panel.hide": "Ocultar el panel",
   "extension_panel.empty": "Este panel no tiene nada para mostrar.",
+  "extension_panel.page_refused": "No se puede mostrar esta página: los paneles solo abren páginas http de este equipo (127.0.0.1, localhost o [::1]).",
   "panel_providers.state.starting": "Iniciando…",
   "panel_providers.state.running": "En marcha",
   "panel_providers.state.restarting": "Se detuvo; iniciando de nuevo…",
