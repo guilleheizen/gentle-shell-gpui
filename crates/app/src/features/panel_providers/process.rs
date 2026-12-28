@@ -12,9 +12,11 @@ use gentle_core::panel_provider::{self as core, ProviderConfig};
 
 /// The longest stderr line read whole; a longer one is skipped.
 const STDERR_LINE_MAX: usize = 64 * 1024;
-/// How long an exit waits for the rest of stderr (a child it left may hold
-/// the pipe open).
+/// How long an exit waits for the rest of stdout and of stderr (a process
+/// that left the group may hold a pipe open).
 const STDERR_WAIT: Duration = Duration::from_millis(500);
+/// How often the waiter thread asks whether the program exited.
+const EXIT_POLL: Duration = Duration::from_millis(50);
 
 /// What a provider's threads report.
 #[derive(Debug)]
@@ -108,12 +110,15 @@ impl Process {
                 })
                 .map_err(|error| error.to_string())?;
         }
+        // Closed once stdout is read to its end, so every panel it printed
+        // is in before the exit is reported.
+        let (stdout_open, stdout_done) = mpsc::channel::<()>();
         {
-            let child = child.clone();
-            let stopping = stopping.clone();
+            let events = events.clone();
             std::thread::Builder::new()
                 .name("panel-provider-stdout".into())
                 .spawn(move || {
+                    let _open = stdout_open;
                     let mut reader = BufReader::new(stdout);
                     while let Ok(Some(line)) = next_line(&mut reader, core::LINE_MAX) {
                         let panel = line
@@ -124,14 +129,32 @@ impl Process {
                             let _ = events.send_blocking(Event::Panel(panel));
                         }
                     }
-                    // Its stdout is closed: wait for it to end, unless the
-                    // app is stopping it.
+                })
+                .map_err(|error| error.to_string())?;
+        }
+        {
+            let child = child.clone();
+            let stopping = stopping.clone();
+            std::thread::Builder::new()
+                .name("panel-provider-wait".into())
+                .spawn(move || {
+                    // Wait for the program to end, unless the app is
+                    // stopping it (which stops its group itself).
                     while !stopping.load(Ordering::Relaxed) {
                         match child.lock().map(|mut child| child.try_wait()) {
-                            Ok(Ok(None)) => std::thread::sleep(Duration::from_millis(50)),
+                            Ok(Ok(None)) => std::thread::sleep(EXIT_POLL),
                             _ => break,
                         }
                     }
+                    // It ended on its own: stop what it left in its group
+                    // before it starts again, which also closes the pipes
+                    // those held open.
+                    if !stopping.load(Ordering::Relaxed)
+                        && let Ok(mut child) = child.lock()
+                    {
+                        pi_rpc::kill_tree(&mut child);
+                    }
+                    let _ = stdout_done.recv_timeout(STDERR_WAIT);
                     let _ = stderr_done.recv_timeout(STDERR_WAIT);
                     let _ = events.send_blocking(Event::Exited);
                 })

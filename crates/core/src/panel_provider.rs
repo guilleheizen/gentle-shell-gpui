@@ -44,8 +44,9 @@ pub struct ProviderConfig {
 }
 
 /// The providers `panelProviders` names, in its order. Entries without a
-/// valid id or a command, and later entries repeating an id, are skipped;
-/// an `icon` or `logo` that is not an absolute path is none.
+/// valid id or a command, or with a `cwd` that is not an absolute path, and
+/// later entries repeating an id, are skipped; an `icon` or `logo` that is
+/// not an absolute path is none.
 pub fn configs(value: &Value) -> Vec<ProviderConfig> {
     let Some(entries) = value.as_array() else {
         return Vec::new();
@@ -84,10 +85,15 @@ fn config(entry: &Value) -> Option<ProviderConfig> {
             .map(PathBuf::from)
     };
     let absolute = |key: &str| text(key).filter(|path| path.is_absolute());
+    // A relative folder would depend on where the app was started.
+    let cwd = text("cwd");
+    if cwd.as_ref().is_some_and(|cwd| !cwd.is_absolute()) {
+        return None;
+    }
     Some(ProviderConfig {
         id: id.to_string(),
         command,
-        cwd: text("cwd"),
+        cwd,
         icon: absolute("icon"),
         logo: absolute("logo"),
     })
@@ -194,6 +200,10 @@ mod tests {
     const ABS: &str = "/opt/runeguard/runa.svg";
     #[cfg(windows)]
     const ABS: &str = r"C:\runeguard\runa.svg";
+    #[cfg(unix)]
+    const DIR: &str = "/tmp";
+    #[cfg(windows)]
+    const DIR: &str = r"C:\runeguard";
 
     /// S8: the documented entry, with every field.
     #[test]
@@ -201,7 +211,7 @@ mod tests {
         let read = configs(&json!([{
             "id": "runeguard",
             "command": ["runeguard", "panel"],
-            "cwd": "/tmp",
+            "cwd": DIR,
             "icon": ABS,
             "logo": ABS,
         }]));
@@ -210,7 +220,7 @@ mod tests {
             [ProviderConfig {
                 id: "runeguard".into(),
                 command: vec!["runeguard".into(), "panel".into()],
-                cwd: path("/tmp"),
+                cwd: path(DIR),
                 icon: path(ABS),
                 logo: path(ABS),
             }]
@@ -362,5 +372,57 @@ mod tests {
         assert!(backoff.exited(start + secs(60), secs(1)).is_some());
         let fifth = start + secs(60) + Duration::from_millis(500);
         assert_eq!(backoff.exited(fifth, secs(1)), None, "five within 60 s");
+    }
+}
+
+/// Edge cases of the config and the backoff.
+#[cfg(test)]
+mod probes {
+    use super::*;
+    use serde_json::json;
+
+    #[cfg(unix)]
+    const ABS: &str = "/opt/runeguard";
+    #[cfg(windows)]
+    const ABS: &str = r"C:\runeguard";
+
+    /// S10: 1, 2, 4, 8 s, then failed on the fifth exit within 60 s.
+    #[test]
+    fn backoff_then_fail_on_the_fifth_exit() {
+        let mut backoff = Backoff::default();
+        let start = Instant::now();
+        let waits: Vec<_> = (0..4)
+            .map(|n| backoff.exited(start + Duration::from_secs(n), Duration::ZERO))
+            .collect();
+        let expected: Vec<_> = [1, 2, 4, 8].map(|s| Some(Duration::from_secs(s))).into();
+        assert_eq!(waits, expected);
+        assert_eq!(
+            backoff.exited(start + Duration::from_secs(59), Duration::ZERO),
+            None
+        );
+    }
+
+    /// S8: a command is an argv list; one string with spaces stays one
+    /// argument, never split by a shell.
+    #[test]
+    fn a_command_string_stays_one_argument() {
+        let read = configs(&json!([{"id": "a", "command": ["sh -c 'x'"]}]));
+        assert_eq!(read[0].command, ["sh -c 'x'"]);
+    }
+
+    /// S8: icon and logo must be absolute (else none); a relative `cwd`
+    /// skips the whole entry, since it would run somewhere unintended.
+    #[test]
+    fn relative_paths_are_rejected() {
+        let read = configs(&json!([
+            {"id": "rel", "command": ["x"], "icon": "runa.svg", "logo": "./logo.png"},
+            {"id": "cwd", "command": ["x"], "cwd": "projects/runeguard"},
+            {"id": "dot", "command": ["x"], "cwd": "."},
+            {"id": "abs", "command": ["x"], "cwd": ABS},
+        ]));
+        let ids: Vec<_> = read.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["rel", "abs"]);
+        assert_eq!((&read[0].icon, &read[0].logo), (&None, &None));
+        assert_eq!(read[1].cwd.as_deref(), Some(std::path::Path::new(ABS)));
     }
 }

@@ -81,6 +81,51 @@ fn rail_icons_are_capped_and_checked() {
     assert!(load_icon(&dir.0).is_none(), "a folder");
 }
 
+/// S11: a rail icon never makes the app read another file: an `<image>`
+/// naming a path is dropped, and the icon kept is the cleaned SVG.
+#[test]
+fn rail_icons_lose_external_references() {
+    let dir = crate::TestDir::new();
+    let picture = write(&dir.0, "picture.png", &png(4, 4));
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 24 24"><path d="M12 2v20" stroke="black"/><image href="{0}" width="24" height="24"/><image xlink:href="{0}" width="24" height="24"/></svg>"#,
+        picture.display()
+    );
+    let icon = load_icon(&write(&dir.0, "linked.svg", svg.as_bytes())).expect("still an icon");
+    let text = String::from_utf8_lossy(&icon);
+    assert!(!text.contains("picture.png"), "{text}");
+    assert!(!text.contains("<image"), "{text}");
+    assert!(text.contains("<path"), "{text}");
+    assert!(gentle_core::panel_provider::icon_svg(&icon));
+}
+
+/// A FIFO (or any other file that isn't a regular one) is never opened, so
+/// reading an icon or logo can't block its thread.
+#[cfg(unix)]
+#[test]
+fn special_files_are_not_opened() {
+    let dir = crate::TestDir::new();
+    let fifo = dir.0.join("icon.svg");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (done, read) = std::sync::mpsc::channel();
+    let path = fifo.clone();
+    std::thread::spawn(move || {
+        let _ = done.send((load_icon(&path).is_none(), load_logo(&path).is_none()));
+    });
+    let answer = read.recv_timeout(std::time::Duration::from_secs(2));
+    if answer.is_err() {
+        // Let the blocked open go on: a writer arrives and leaves.
+        let _ = std::fs::OpenOptions::new().write(true).open(&fifo);
+    }
+    assert_eq!(answer, Ok((true, true)), "a FIFO blocked the read");
+}
+
 /// S11: the logo is a PNG, JPEG or SVG of at most 1 MiB and 4096 px per
 /// side; anything else is none.
 #[test]
@@ -299,6 +344,66 @@ mod running {
         assert_eq!(std::fs::read_to_string(path).unwrap_or_default(), expected);
     }
 
+    fn alive(pid: &str) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", pid])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    fn wait_dead(pid: &str) -> bool {
+        for _ in 0..300 {
+            if !alive(pid) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    /// S10: when a provider's program exits, what it left running in its
+    /// group is stopped before it starts again (even when that holds its
+    /// stdout open).
+    #[gpui_kit::test]
+    fn an_exit_stops_what_the_provider_left(cx: &mut TestAppContext) {
+        let dir = crate::TestDir::new();
+        let pid = dir.0.join("pid");
+        let script = "sleep 600 & echo $! > \"$0\"; exit 0";
+        let providers = start(cx, vec![sh("p", script, &pid)]);
+        settle(&providers, cx, "the restart", |p| {
+            p.list()[0].state() == &State::Restarting
+        });
+        let left = std::fs::read_to_string(&pid).unwrap();
+        let left = left.trim();
+        assert!(wait_dead(left), "{left} survived its provider");
+        providers.update(cx, |p, _| p.quit());
+    }
+
+    /// S10: a provider whose start finishes after the app began quitting is
+    /// stopped at once, never kept.
+    #[gpui_kit::test]
+    fn a_start_after_quit_is_stopped(cx: &mut TestAppContext) {
+        let dir = crate::TestDir::new();
+        let pid = dir.0.join("pid");
+        let script = "echo $$ > \"$0\"; exec sleep 600";
+        let providers = start(cx, vec![sh("p", script, &pid)]);
+        // Quit before the spawn on the background executor has run.
+        providers.update(cx, |p, _| p.quit());
+        for _ in 0..50 {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        providers.read_with(cx, |p, _| {
+            assert!(p.list[0].process.is_none(), "kept after quit");
+            assert!(!p.list()[0].accepts_actions());
+        });
+        if let Ok(text) = std::fs::read_to_string(&pid) {
+            assert!(wait_dead(text.trim()), "{text} still runs");
+        }
+    }
+
     /// S10: quitting stops the provider and what it started.
     #[gpui_kit::test]
     fn quitting_stops_the_process_tree(cx: &mut TestAppContext) {
@@ -315,14 +420,6 @@ mod running {
             std::thread::sleep(Duration::from_millis(10));
         }
         let text = std::fs::read_to_string(&pids).unwrap();
-        let alive = |pid: &str| {
-            std::process::Command::new("kill")
-                .args(["-0", pid])
-                .stderr(std::process::Stdio::null())
-                .status()
-                .unwrap()
-                .success()
-        };
         let listed: Vec<_> = text.split_whitespace().map(str::to_string).collect();
         assert!(listed.iter().all(|pid| alive(pid)));
         providers.update(cx, |p, _| p.quit());

@@ -12,6 +12,7 @@ mod process;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gentle_core::extension_panel::Panel;
@@ -110,6 +111,9 @@ impl Provider {
 pub struct Providers {
     list: Vec<Provider>,
     quitting: bool,
+    /// [`Self::quitting`] for the threads that start programs: one that
+    /// starts after quitting began is stopped there and then.
+    quit_flag: Arc<AtomicBool>,
     _quit: Subscription,
 }
 
@@ -185,6 +189,7 @@ impl Providers {
         let mut this = Self {
             list,
             quitting: false,
+            quit_flag: Arc::default(),
             _quit: cx.on_app_quit(|this, _| {
                 this.quit();
                 async {}
@@ -211,12 +216,26 @@ impl Providers {
         provider.state = State::Starting;
         provider.started = Instant::now();
         let config = provider.config.clone();
+        let quit_flag = self.quit_flag.clone();
         provider._events = cx.spawn(async move |this, cx| {
             let spawned = cx
                 .background_executor()
-                .spawn(async move { Process::spawn(&config, events) })
+                .spawn(async move {
+                    let process = Process::spawn(&config, events)?;
+                    if quit_flag.load(Ordering::SeqCst) {
+                        // Dropping it kills it with its group.
+                        drop(process);
+                        return Err("the app is quitting".to_string());
+                    }
+                    Ok(process)
+                })
                 .await;
             let started = this.update(cx, |this, cx| match spawned {
+                // Quitting began while it started: never keep it.
+                Ok(process) if this.quitting => {
+                    drop(process);
+                    false
+                }
                 Ok(process) => {
                     this.list[index].process = Some(process);
                     true
@@ -317,6 +336,7 @@ impl Providers {
     /// at once and for at most [`QUIT_WAIT`].
     pub(crate) fn quit(&mut self) {
         self.quitting = true;
+        self.quit_flag.store(true, Ordering::SeqCst);
         let (done, all_done) = std::sync::mpsc::channel::<()>();
         for provider in &mut self.list {
             provider._restart = Task::ready(());
@@ -333,9 +353,13 @@ impl Providers {
     }
 }
 
-/// The bytes of `path`, when it is a file of at most `max` bytes.
+/// The bytes of `path`, when it is a file of at most `max` bytes. Anything
+/// but a regular file (a FIFO, a device) is never opened, so it can't block.
 fn read_capped(path: &Path, max: usize) -> Option<Vec<u8>> {
     use std::io::Read as _;
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
     let file = std::fs::File::open(path).ok()?;
     if !file.metadata().ok()?.is_file() {
         return None;
@@ -346,14 +370,18 @@ fn read_capped(path: &Path, max: usize) -> Option<Vec<u8>> {
 }
 
 /// A provider's rail icon: an SVG of at most 64 KiB that parses; else none
-/// (the puzzle piece).
+/// (the puzzle piece). As with project logos (`workspace::checked_logo`),
+/// `<image>`s naming files are dropped and the cleaned tree is what is kept,
+/// so drawing it never reads another file.
 pub(crate) fn load_icon(path: &Path) -> Option<Arc<[u8]>> {
+    use resvg::usvg;
     let bytes = read_capped(path, core::ICON_MAX_BYTES)?;
     if !core::icon_svg(&bytes) {
         return None;
     }
-    resvg::usvg::Tree::from_data(&bytes, &Default::default()).ok()?;
-    Some(bytes.into())
+    let tree = usvg::Tree::from_data_nested(&bytes, &usvg::Options::default()).ok()?;
+    let cleaned = tree.to_string(&Default::default()).into_bytes();
+    core::icon_svg(&cleaned).then(|| cleaned.into())
 }
 
 /// A provider's header logo: a PNG, JPEG or SVG of at most 1 MiB and 4096

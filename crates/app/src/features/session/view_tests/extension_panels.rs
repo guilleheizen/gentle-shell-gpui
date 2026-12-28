@@ -99,6 +99,33 @@ fn panel_widgets_are_panels_not_chips(cx: &mut TestAppContext) {
     assert!(drawn(cx, "widget-lint-chip"));
 }
 
+/// S3: only an extension's command runs from a panel; a prompt template or
+/// a skill Pi lists among its commands would reach the model.
+#[gpui::test]
+fn a_panel_action_never_runs_a_template_or_a_skill(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    view.update(cx, |view, _| {
+        view.take_commands(&json!({"commands": [
+            {"name": "review", "description": "Review", "source": "prompt"},
+            {"name": "skill:x", "description": "X", "source": "skill"},
+            {"name": "runeguard", "description": "Locks", "source": "extension"},
+            {"name": "nosource", "description": "?"},
+        ]}));
+    });
+    let ready = view.read_with(cx, |view, _| {
+        ["/review", "/skill:x", "/runeguard open hml", "/nosource"]
+            .map(|command| view.panel_command_ready(command))
+    });
+    assert_eq!(ready, [false, false, true, false]);
+    // The `/` menu still lists all of them.
+    let names: Vec<String> = view.read_with(cx, |view, _| {
+        view.commands().into_iter().map(|c| c.name).collect()
+    });
+    for name in ["review", "skill:x", "runeguard", "nosource"] {
+        assert!(names.iter().any(|n| n == name), "{name} in {names:?}");
+    }
+}
+
 /// A tab beside its docked panel, as the workspace's right sidebar shows it.
 struct PanelHost {
     session: Entity<SessionView>,
@@ -129,7 +156,8 @@ fn a_panel_action_runs_only_a_registered_command(cx: &mut TestAppContext) {
             view.backend.started = true;
             view.usage.context_test_ready = true;
             view.usage.context_stats_received = true;
-            view.commands = vec![("runeguard".into(), "Locks".into())];
+            view.take_commands(&json!({"commands": [
+                {"name": "runeguard", "description": "Locks", "source": "extension"}]}));
             view
         });
         PanelHost {

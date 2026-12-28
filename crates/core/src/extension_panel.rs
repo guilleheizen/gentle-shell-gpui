@@ -172,8 +172,13 @@ fn record(line: &str, provider: bool) -> Option<Panel> {
 }
 
 /// The command an action names: `/name args` gives `name`; text that is not
-/// a slash command gives none, so it is never sent as a prompt.
+/// a slash command gives none, so it is never sent as a prompt. A line
+/// break or any other control character anywhere also gives none: the
+/// whole text is what runs.
 pub fn command_name(command: &str) -> Option<&str> {
+    if command.chars().any(char::is_control) {
+        return None;
+    }
     let name = command.strip_prefix('/')?.split_whitespace().next()?;
     (!command[1..].starts_with(char::is_whitespace)).then_some(name)
 }
@@ -488,5 +493,105 @@ mod tests {
             ),
         );
         assert_eq!(parse_provider_line(&huge), None, "over 1 MiB");
+    }
+}
+
+/// Edge cases at the bounds and the command guard.
+#[cfg(test)]
+mod probes {
+    use super::*;
+    use serde_json::json;
+
+    fn one_item(actions: serde_json::Value) -> Option<Panel> {
+        parse(&[json!({"schema": SCHEMA, "title": "t",
+            "sections": [{"items": [{"label": "x", "actions": actions}]}]})
+        .to_string()])
+    }
+
+    fn actions(panel: &Panel) -> &[Action] {
+        let Body::Items(sections) = &panel.body;
+        &sections[0].items[0].actions
+    }
+
+    /// S3: whitespace after the slash, text before it, and line breaks or
+    /// other control characters anywhere name no command.
+    #[test]
+    fn command_name_edges() {
+        for not in [
+            "/\trun",
+            "hello /runeguard",
+            "/runeguard\nopen hml",
+            "/runeguard open\n",
+            "/runeguard open\rhml",
+            "/runeguard\u{0}",
+            "/runeguard \u{1b}[31mopen",
+            "/runeguard\u{7f}",
+            "/runeguard\u{85}",
+        ] {
+            assert_eq!(command_name(not), None, "{not:?}");
+        }
+        assert_eq!(command_name("/runeguard  open"), Some("runeguard"));
+    }
+
+    #[test]
+    fn ansi_styling_is_stripped_from_every_text() {
+        let styled = "\u{1b}[1;31mhml\u{1b}[0m";
+        let panel = parse(&[json!({"schema": SCHEMA, "title": styled,
+            "description": styled, "sections": [{"title": styled, "items": [
+                {"label": styled, "detail": styled,
+                 "actions": [{"label": styled, "command": "/x"}]}]}]})
+        .to_string()])
+        .unwrap();
+        let Body::Items(sections) = &panel.body;
+        let item = &sections[0].items[0];
+        for text in [
+            panel.title.as_str(),
+            panel.description.as_deref().unwrap(),
+            sections[0].title.as_deref().unwrap(),
+            item.label.as_str(),
+            item.detail.as_deref().unwrap(),
+            item.actions[0].label.as_str(),
+        ] {
+            assert_eq!(text, "hml");
+        }
+    }
+
+    #[test]
+    fn at_most_four_actions_are_kept() {
+        let five: Vec<_> = (0..5)
+            .map(|n| json!({"label": format!("a{n}"), "command": format!("/a{n}")}))
+            .collect();
+        let panel = one_item(json!(five)).unwrap();
+        let labels: Vec<_> = actions(&panel).iter().map(|a| a.label.as_str()).collect();
+        assert_eq!(labels, ["a0", "a1", "a2", "a3"]);
+    }
+
+    /// S9: the id bound counts characters, not bytes.
+    #[test]
+    fn an_action_id_is_bounded_in_chars() {
+        let at = "é".repeat(ID_MAX);
+        assert!(at.len() > ID_MAX);
+        let panel = one_item(json!([{"label": "A", "id": at}])).unwrap();
+        assert_eq!(actions(&panel)[0].id.as_deref(), Some(at.as_str()));
+        let over = "é".repeat(ID_MAX + 1);
+        assert_eq!(one_item(json!([{"label": "A", "id": over}])), None);
+    }
+
+    /// S9: a record of exactly [`RECORD_MAX`] bytes is read; one byte more
+    /// is not.
+    #[test]
+    fn the_record_bound_is_exact() {
+        let base = json!({"type": "panel", "schema": SCHEMA, "title": "t",
+            "sections": [], "pad": ""})
+        .to_string();
+        let pad = RECORD_MAX - base.len();
+        let at = base.replace("\"pad\":\"\"", &format!("\"pad\":\"{}\"", "x".repeat(pad)));
+        assert_eq!(at.len(), RECORD_MAX);
+        assert!(parse(std::slice::from_ref(&at)).is_some());
+        assert!(parse_provider_line(&at).is_some());
+        let over = at.replace("\"pad\":\"", "\"pad\":\"x");
+        assert_eq!(over.len(), RECORD_MAX + 1);
+        assert_eq!(parse(std::slice::from_ref(&over)), None);
+        assert_eq!(parse_provider_line(&over), None);
     }
 }
