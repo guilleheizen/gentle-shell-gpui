@@ -35,6 +35,8 @@ pub(super) struct TabEntry {
     pub pane: Option<PaneId>,
     pub title: SharedString,
     pub kind: PaneKind,
+    /// Its focused pane's path (a web app's id), for its icon.
+    pub path: Option<PathBuf>,
     /// Active, in the shown workspace: the tab on screen.
     pub shown: bool,
     pub pinned: bool,
@@ -288,6 +290,15 @@ pub(super) fn pane_kind_name(kind: PaneKind, cx: &App) -> String {
         PaneKind::Browser => "workspace.pane_kind.browser",
     };
     language::text(cx, key)
+}
+
+/// A pane's icon: a web app's configured SVG, painted as a mask like its
+/// rail icon, else its kind's.
+pub(super) fn pane_icon(kind: PaneKind, path: Option<&Path>, cx: &App) -> Icon {
+    match crate::features::web_apps::tab_icon(kind, path, cx) {
+        Some(svg) => Icon::default().data(&svg),
+        None => Icon::new(kind.icon()),
+    }
 }
 
 /// What a tab not built yet shows: the name it had, its file, or its kind
@@ -586,6 +597,7 @@ impl Workspace {
                                 .map(|pane| saved_title(pane, cx))
                                 .unwrap_or_default(),
                             kind: focused.map_or(PaneKind::Agent, |p| p.kind),
+                            path: focused.and_then(|p| p.path.clone()),
                             shown,
                             pinned: tab.pinned,
                             running: false,
@@ -613,6 +625,7 @@ impl Workspace {
                                 .panes
                                 .get(focused)
                                 .map_or(PaneKind::Agent, |p| p.item.kind),
+                            path: self.panes.get(focused).and_then(|p| p.path.clone()),
                             shown,
                             pinned: tab.pinned,
                             running: self.tab_running(tab),
@@ -802,9 +815,11 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// A tab's kind icon in its state's tone.
-    pub(super) fn tab_icon(tab: &TabEntry) -> Icon {
-        Icon::new(tab.kind.icon()).small().text_color(tab.tone())
+    /// A tab's icon in its state's tone.
+    pub(super) fn tab_icon(tab: &TabEntry, cx: &App) -> Icon {
+        pane_icon(tab.kind, tab.path.as_deref(), cx)
+            .small()
+            .text_color(tab.tone())
     }
 
     /// A New workspace button: the workspace switcher, like Search

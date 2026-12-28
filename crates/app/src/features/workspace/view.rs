@@ -327,6 +327,11 @@ impl Workspace {
                             _ => None,
                         }
                         .unwrap_or(PaneKind::Agent);
+                        let path = match (&focused, &saved) {
+                            (Some(id), _) => self.panes.get(id).and_then(|p| p.path.clone()),
+                            (None, Some(saved)) => saved.path.clone(),
+                            _ => None,
+                        };
                         let count = tab.state.len();
                         let title = match (&focused, &saved) {
                             (Some(id), _) => self.pane_title(*id),
@@ -467,7 +472,7 @@ impl Workspace {
                                             .text_color(icon_color)
                                             .child("❀")
                                             .into_any_element(),
-                                        None => Icon::new(kind.icon())
+                                        None => sidebars::pane_icon(kind, path.as_deref(), cx)
                                             .small()
                                             .text_color(icon_color)
                                             .into_any_element(),

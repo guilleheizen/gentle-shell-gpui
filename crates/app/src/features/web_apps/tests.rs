@@ -272,6 +272,52 @@ mod running {
         drop(view);
     }
 
+    /// S9: a web app's tab is drawn with its configured icon (the one its
+    /// rail icon paints); with none, an invalid one, an unknown id or
+    /// another pane kind, nothing replaces the kind's icon.
+    #[gpui_kit::test]
+    fn a_web_app_tab_shows_its_configured_icon(cx: &mut TestAppContext) {
+        use crate::shared::pane::PaneKind;
+        let dir = crate::TestDir::new();
+        let tower = dir.0.join("tower.svg");
+        std::fs::write(
+            &tower,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 4h16v16H4z"/></svg>"#,
+        )
+        .unwrap();
+        let bad = dir.0.join("bad.svg");
+        std::fs::write(&bad, "not an svg").unwrap();
+        let mut with = sh("tower", "exit 0", &dir.0);
+        with.icon = Some(tower);
+        let mut invalid = sh("bad", "exit 0", &dir.0);
+        invalid.icon = Some(bad);
+        let apps = start(cx, vec![with, invalid, sh("plain", "exit 0", &dir.0)]);
+        let loaded = |cx: &mut TestAppContext| {
+            apps.read_with(cx, |apps, _| apps.get("tower").and_then(|app| app.icon()))
+        };
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if loaded(cx).is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let rail = loaded(cx).expect("the rail icon loads");
+        let tab = |kind, id: &str, cx: &mut TestAppContext| {
+            cx.update(|cx| super::super::tab_icon(kind, Some(Path::new(id)), cx))
+        };
+        assert_eq!(tab(PaneKind::WebApp, "tower", cx), Some(rail));
+        assert_eq!(tab(PaneKind::WebApp, "bad", cx), None, "invalid");
+        assert_eq!(tab(PaneKind::WebApp, "plain", cx), None, "no icon");
+        assert_eq!(tab(PaneKind::WebApp, "gone", cx), None, "unknown id");
+        assert_eq!(tab(PaneKind::Terminal, "tower", cx), None, "other kind");
+        assert_eq!(
+            cx.update(|cx| super::super::tab_icon(PaneKind::WebApp, None, cx)),
+            None,
+            "no id"
+        );
+    }
+
     /// S3: a web app `webApps` no longer names fails instead of running.
     #[gpui_kit::test]
     fn an_unknown_id_fails(cx: &mut TestAppContext) {

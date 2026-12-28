@@ -7,6 +7,7 @@
 
 use std::collections::VecDeque;
 use std::io::{BufRead as _, BufReader};
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -19,6 +20,7 @@ use crate::features::browser::WebSurface;
 use crate::features::tower::{Server, drain, tied_to_stdin};
 use crate::shared::button::ActionButton;
 use crate::shared::language;
+use crate::shared::pane::PaneKind;
 use crate::shared::ui;
 
 /// How many of its last stderr lines a failed start shows.
@@ -75,6 +77,15 @@ pub fn web_apps(cx: &App) -> Option<Entity<WebApps>> {
 /// Web app `id`'s configuration, while `webApps` names it.
 pub fn config(id: &str, cx: &App) -> Option<WebAppConfig> {
     Some(web_apps(cx)?.read(cx).get(id)?.config.clone())
+}
+
+/// The configured icon a pane of `kind` showing `path` draws instead of its
+/// kind's: a web app's, once loaded and valid.
+pub fn tab_icon(kind: PaneKind, path: Option<&Path>, cx: &App) -> Option<Arc<[u8]>> {
+    if kind != PaneKind::WebApp {
+        return None;
+    }
+    web_apps(cx)?.read(cx).get(&path?.to_string_lossy())?.icon()
 }
 
 /// Read the web apps `settings.json` names (once: no hot reload).

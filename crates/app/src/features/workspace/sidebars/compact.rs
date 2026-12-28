@@ -212,6 +212,7 @@ impl Workspace {
                                     Some(id),
                                     pane.title.clone(),
                                     pane.item.kind,
+                                    pane.path.clone(),
                                     pane.running,
                                     pane.needs_you,
                                     pane.done_unseen,
@@ -225,12 +226,13 @@ impl Workspace {
                             .map(|pane| {
                                 let needs_you = saved_needs_you(pane, cx);
                                 let title = saved_title(pane, cx);
-                                (None, title, pane.kind, false, needs_you, false)
+                                let path = pane.path.clone();
+                                (None, title, pane.kind, path, false, needs_you, false)
                             })
                             .collect(),
                     };
                     let tab_id = tab.id;
-                    for (leaf, (pane, title, kind, running, needs_you, done_unseen)) in
+                    for (leaf, (pane, title, kind, path, running, needs_you, done_unseen)) in
                         entries.into_iter().enumerate()
                     {
                         use gentle_core::tab_attention::{TabStatus, tab_status};
@@ -273,7 +275,11 @@ impl Workspace {
                                         Tooltip::new(tip.clone()).build(window, cx)
                                     })
                                 })
-                                .child(Icon::new(kind.icon()).xsmall().text_color(color))
+                                .child(
+                                    pane_icon(kind, path.as_deref(), cx)
+                                        .xsmall()
+                                        .text_color(color),
+                                )
                                 .child(
                                     div()
                                         .text_xs()
@@ -329,7 +335,11 @@ impl Workspace {
                     .when(!self.popups_open(), |d| {
                         d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                     })
-                    .child(Icon::new(tab.kind.icon()).xsmall().text_color(tab.tone()))
+                    .child(
+                        pane_icon(tab.kind, tab.path.as_deref(), cx)
+                            .xsmall()
+                            .text_color(tab.tone()),
+                    )
                     .child(
                         div()
                             .text_xs()

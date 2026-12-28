@@ -214,7 +214,7 @@ impl Workspace {
                         .bg(ui::petal()),
                 )
             })
-            .child(Self::tab_icon(tab))
+            .child(Self::tab_icon(tab, cx))
             .child(self.tab_title(
                 tab,
                 ui::SIDEBAR_TEXT_SIZE,
@@ -299,6 +299,7 @@ impl Workspace {
                         Some(id),
                         pane.title.clone(),
                         pane.item.kind,
+                        pane.path.clone(),
                         pane.running,
                         pane.needs_you,
                         pane.done_unseen,
@@ -312,7 +313,8 @@ impl Workspace {
                 .map(|pane| {
                     let needs_you = saved_needs_you(pane, cx);
                     let title = saved_title(pane, cx);
-                    (None, title, pane.kind, false, needs_you, false)
+                    let path = pane.path.clone();
+                    (None, title, pane.kind, path, false, needs_you, false)
                 })
                 .collect(),
         };
@@ -320,7 +322,7 @@ impl Workspace {
             .into_iter()
             .enumerate()
             .map(
-                |(index, (pane, title, kind, running, needs_you, done_unseen))| {
+                |(index, (pane, title, kind, path, running, needs_you, done_unseen))| {
                     use gentle_core::tab_attention::{TabStatus, tab_status};
                     let selected = entry.shown && pane.is_some() && pane == entry.pane;
                     let status = tab_status(needs_you, running, done_unseen);
@@ -350,7 +352,11 @@ impl Workspace {
                         .cursor_pointer()
                         .when(selected, |d| d.bg(ui::raised()))
                         .hover(|d| d.bg(ui::surface_hover()))
-                        .child(Icon::new(kind.icon()).small().text_color(color))
+                        .child(
+                            pane_icon(kind, path.as_deref(), cx)
+                                .small()
+                                .text_color(color),
+                        )
                         .child(
                             div()
                                 .flex_1()
