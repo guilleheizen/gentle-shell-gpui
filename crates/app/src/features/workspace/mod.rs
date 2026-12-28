@@ -667,9 +667,10 @@ pub struct Workspace {
         Subscription,
     )>,
     /// The extension panel docked in the right sidebar in place of the tool
-    /// under it, by id, while the shown tab's agent declares it. Never saved.
+    /// under it: a panel provider's, or one the shown tab's agent declares
+    /// (while it does). Never saved.
     extension_panel: Option<(
-        String,
+        crate::features::extension_panels::PanelRef,
         Entity<crate::features::extension_panels::ExtensionPanelDock>,
         Subscription,
     )>,
