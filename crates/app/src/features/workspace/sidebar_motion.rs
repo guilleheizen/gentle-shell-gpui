@@ -1,7 +1,7 @@
 //! Sidebar visibility transitions never interpolate the persisted resize width.
 
 use super::*;
-use gentle_core::workspaces::{SidebarSlide, shown_sidebar_width};
+use gentle_core::workspaces::{SidebarSlide, shown_sidebar_width, shown_sidebar_width_at_least};
 use std::time::Instant;
 
 #[derive(Default)]
@@ -16,6 +16,9 @@ pub(super) struct SidebarMotion {
     /// Turned on, and not docked since: closing it turns it off again.
     pub(super) turned_on: bool,
     pub(super) active_drag: std::rc::Weak<std::cell::Cell<u64>>,
+    /// The narrowest it draws at for what it shows, at 100 % (0 for no
+    /// floor), set each frame: see [`Workspace::right_sidebar_floor`].
+    pub(super) floor: f32,
 }
 
 impl SidebarMotion {
@@ -55,6 +58,21 @@ impl SidebarMotion {
 }
 
 impl Workspace {
+    /// P9: while the docked panel shows a page, the right sidebar is at
+    /// least as wide as the Devices dock, which draws in px (so its width
+    /// at 100 % is that over the interface scale, as its request below).
+    pub(super) fn right_sidebar_floor(&self, scale: f32, cx: &App) -> f32 {
+        let page = self
+            .extension_panel
+            .as_ref()
+            .is_some_and(|(_, dock, _)| dock.read(cx).shows_page(cx));
+        if page {
+            crate::features::devices::DOCK_WIDTH / scale
+        } else {
+            0.
+        }
+    }
+
     /// The effective row geometry is computed once from all dock reservations.
     pub(super) fn responsive_geometry(
         &self,
@@ -179,6 +197,8 @@ impl Workspace {
         };
         let width = if matches!(side, Side::Tabs) && self.sidebar_compact {
             COMPACT_SIDEBAR_WIDTH
+        } else if matches!(side, Side::Files) {
+            shown_sidebar_width_at_least(saved, motion.floor, window)
         } else {
             shown_sidebar_width(saved, window)
         };

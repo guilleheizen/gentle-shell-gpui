@@ -263,6 +263,33 @@ impl ExtensionPanelDock {
         cx.notify();
     }
 
+    /// What the body shows as a page: `Some(Some(url))` a page,
+    /// `Some(None)` a refused URL, `None` no page. A page shows while its
+    /// provider runs: one that is starting again names a server that is
+    /// gone, and its next line names the new one.
+    fn page_of(panel: Option<&Panel>, running: bool) -> Option<Option<&str>> {
+        match panel.map(|panel| &panel.body) {
+            Some(Body::Page { url }) if running => Some(url.as_deref()),
+            _ => None,
+        }
+    }
+
+    /// The panel shows a page now (a refused URL's error is no page): the
+    /// right sidebar is then at least as wide as the Devices dock (P9).
+    pub fn shows_page(&self, cx: &App) -> bool {
+        let Some(shown) = self.shown(cx) else {
+            return false;
+        };
+        let running = match &shown.origin {
+            Origin::Provider { state, .. } => *state == State::Running,
+            Origin::Session(_) => true,
+        };
+        matches!(
+            Self::page_of(shown.panel.as_deref(), running),
+            Some(Some(_))
+        )
+    }
+
     fn shown(&self, cx: &App) -> Option<Shown> {
         match self.source.as_ref()? {
             Source::Session(weak) => {
@@ -496,12 +523,7 @@ impl Render for ExtensionPanelDock {
             ),
         };
         let running = state.as_ref().is_none_or(|state| *state == State::Running);
-        // A page shows while its provider runs: one that is starting again
-        // names a server that is gone, and its next line names the new one.
-        let page = match panel.as_ref().map(|panel| &panel.body) {
-            Some(Body::Page { url }) if running => Some(url.as_deref()),
-            _ => None,
-        };
+        let page = Self::page_of(panel.as_deref(), running);
         let surface = self.sync_page(page.flatten(), cx);
         let mut blocks = Vec::new();
         if let Some(state) = &state {

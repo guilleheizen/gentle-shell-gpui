@@ -2653,6 +2653,96 @@ mod extension_panel_tests {
         stop(&providers, &mut cx);
     }
 
+    /// The right sidebar's drawn content width in px (its wrapper holds the
+    /// 6 px divider too), and the interface scale.
+    #[cfg(unix)]
+    fn right_width(cx: &mut VisualTestContext) -> f32 {
+        drawn(cx, "files-sidebar-panel");
+        let bounds = cx.debug_bounds("files-sidebar-panel").expect("docked");
+        let scale = cx.update(|window, _| f32::from(window.rem_size()) / 16.);
+        f32::from(bounds.size.width) - 6. * scale
+    }
+
+    /// P9: a page panel draws at least as wide as the Devices dock, and a
+    /// drag still makes it wider; the saved width is not the floor, and an
+    /// items panel and Files keep it.
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_page_panel_is_at_least_as_wide_as_the_devices_dock(cx: &mut TestAppContext) {
+        use crate::features::devices::DOCK_WIDTH;
+        use crate::features::panel_providers::tests::{page_line, panel_line, sh};
+        let files = crate::TestDir::new();
+        let flag = files.0.join("items");
+        let script = format!(
+            "printf '%s\\n' '{}'; while [ ! -e \"$0\" ]; do sleep 0.02; done; \
+             printf '%s\\n' '{}'; exec cat >/dev/null",
+            page_line("http://127.0.0.1:9/#t=x", false),
+            panel_line("items", "close:hml")
+        );
+        let (workspace, providers, mut cx, _dir) =
+            with_providers(cx, vec![sh("rune", &script, &flag)], false);
+        let set = |width: f32, cx: &mut VisualTestContext| {
+            act(&workspace, cx, |ws, _, cx| {
+                ws.files_sidebar_width = width;
+                cx.notify();
+            })
+        };
+        let saved = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |ws, cx| {
+                (ws.files_sidebar_width, ws.snapshot(cx).files_sidebar_width)
+            })
+        };
+        set(300., &mut cx);
+        assert!((right_width(&mut cx) - 300.).abs() < 0.5, "Files as saved");
+
+        click(&workspace, &mut cx, "panel-provider-rune");
+        until_drawn(&mut cx, "extension-panel-page");
+        let page = right_width(&mut cx);
+        assert!(page >= DOCK_WIDTH - 0.5, "as wide as Devices: {page}");
+        assert_eq!(saved(&mut cx), (300., 300.), "the floor is not saved");
+
+        // A wider saved width shows as saved.
+        set(450., &mut cx);
+        assert!((right_width(&mut cx) - 450.).abs() < 0.5);
+        set(300., &mut cx);
+
+        // Its left edge still drags it wider; a drag inside the floor
+        // saves nothing.
+        // The handle is the wrapper's 6 px at its left edge.
+        let panel = cx.debug_bounds("files-sidebar-panel").expect("docked");
+        let from = gpui_kit::point(panel.left() + gpui_kit::px(3.), panel.center().y);
+        let drag = |to: gpui_kit::Point<gpui_kit::Pixels>, cx: &mut VisualTestContext| {
+            use gpui_kit::{Modifiers, MouseButton};
+            cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+            for _ in 0..2 {
+                cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+            }
+            cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+            act(&workspace, cx, |_, _, _| ());
+        };
+        let inside = gpui_kit::point(from.x + gpui_kit::px(60.), from.y);
+        drag(inside, &mut cx);
+        assert_eq!(saved(&mut cx).0, 300., "inside the floor");
+        assert!((right_width(&mut cx) - page).abs() < 0.5);
+        let wider = gpui_kit::point(from.x - gpui_kit::px(40.), from.y);
+        drag(wider, &mut cx);
+        let dragged = saved(&mut cx).0;
+        assert!(dragged > page + 20., "wider: {dragged}");
+        assert!((right_width(&mut cx) - dragged).abs() < 0.5);
+        set(300., &mut cx);
+
+        // The provider's next items line: today's width again.
+        std::fs::write(&flag, "").unwrap();
+        until_drawn(&mut cx, "extension-panel-action-0-0-0");
+        assert!((right_width(&mut cx) - 300.).abs() < 0.5, "items as saved");
+        act(&workspace, &mut cx, |ws, window, cx| {
+            ws.select_right_tool(LayoutTool::Files, window, cx)
+        });
+        assert!((right_width(&mut cx) - 300.).abs() < 0.5, "Files as saved");
+        assert_eq!(saved(&mut cx), (300., 300.));
+        stop(&providers, &mut cx);
+    }
+
     /// S10/S11: a provider's panel stays open whatever tab is shown, while
     /// an agent's still follows its tab (S2, unchanged).
     #[cfg(unix)]

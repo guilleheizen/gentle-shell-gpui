@@ -229,9 +229,16 @@ impl Workspace {
             Side::Tabs => self.tabs_sidebar_width,
             Side::Files => self.files_sidebar_width,
         };
+        // A drag inside a page panel's floor (P9) moves nothing, so the
+        // width saved for the other panels stays.
+        let floor = match side {
+            Side::Tabs => 0.,
+            Side::Files => self.files_sidebar_motion.floor,
+        };
         if rendered_width > 0.
             && !(saved > rendered_width && pointer >= rendered_width)
             && let Some(w) = drag_saved_width(action, pointer, window_width, saved)
+            && w >= floor
         {
             match side {
                 Side::Tabs => self.resize_tab_sidebar(w, cx),
@@ -324,6 +331,7 @@ impl Render for Workspace {
         if tabs_moving || (files_moving && has_right_panel) {
             ui::request_animation_frame(window);
         }
+        self.files_sidebar_motion.floor = self.right_sidebar_floor(scale, cx);
         let plan = self.responsive_plan(window_px_at_100, scale, now, cx);
         let geometry = plan.layout;
         let (tabs_width, tabs_gap) = geometry.tabs;
@@ -377,7 +385,10 @@ impl Render for Workspace {
                 && (files_sidebar.is_some() || floating_sidebar.is_some()),
             cx,
         );
-        let overlay_width = self.files_sidebar_width.min(floating_width);
+        let overlay_width = self
+            .files_sidebar_width
+            .max(self.files_sidebar_motion.floor)
+            .min(floating_width);
         // Native web views would cover a screen or a dialog opened over
         // them, and swallow the pointer while a pane is dragged over them;
         // device cards stop capturing while covered.

@@ -444,6 +444,18 @@ pub fn shown_sidebar_width(saved: f32, window: f32) -> f32 {
     saved_sidebar_width(saved).min(cap)
 }
 
+/// [`shown_sidebar_width`] for content that needs at least `floor` (a page
+/// panel, as wide as the Devices dock): raised to the floor as far as the
+/// window's share allows, past the drag maximum if need be. The saved
+/// width is not changed, so other content keeps it.
+pub fn shown_sidebar_width_at_least(saved: f32, floor: f32, window: f32) -> f32 {
+    let shown = shown_sidebar_width(saved, window);
+    if !floor.is_finite() {
+        return shown;
+    }
+    shown.max(floor.min((window * SIDEBAR_MAX_SHARE).max(SIDEBAR_MIN_WIDTH)))
+}
+
 /// What dragging a sidebar's inner edge does.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SidebarDrag {
@@ -894,6 +906,25 @@ mod tests {
         // Never narrower than the minimum, however small the window.
         assert_eq!(shown_sidebar_width(300., 300.), SIDEBAR_MIN_WIDTH);
         assert_eq!(shown_sidebar_width(f32::NAN, 1600.), SIDEBAR_DEFAULT_WIDTH);
+    }
+
+    #[test]
+    fn a_floor_raises_the_shown_width_within_the_windows_share() {
+        // No floor: as before.
+        assert_eq!(shown_sidebar_width_at_least(260., 0., 1600.), 260.);
+        // A narrower saved width shows at the floor, a wider one as saved.
+        assert_eq!(shown_sidebar_width_at_least(260., 400., 1600.), 400.);
+        assert_eq!(shown_sidebar_width_at_least(450., 400., 1600.), 450.);
+        // The window's share still caps it, never below the minimum.
+        assert_eq!(shown_sidebar_width_at_least(260., 400., 900.), 360.);
+        assert_eq!(
+            shown_sidebar_width_at_least(260., 400., 300.),
+            SIDEBAR_MIN_WIDTH
+        );
+        // A floor past the maximum (a smaller interface size) holds while
+        // the window has room for it.
+        assert_eq!(shown_sidebar_width_at_least(260., 500., 1600.), 500.);
+        assert_eq!(shown_sidebar_width_at_least(260., f32::NAN, 1600.), 260.);
     }
 
     #[test]
