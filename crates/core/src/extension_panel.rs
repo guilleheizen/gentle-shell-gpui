@@ -26,6 +26,8 @@ pub const RECORD_MAX: usize = 1 << 20;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Panel {
     pub title: String,
+    /// A line under the title (at most [`DETAIL_MAX`] chars).
+    pub description: Option<String>,
     /// A bundled icon's name (`lock`, `key-round`…), as the extension sent it.
     pub icon: Option<String>,
     pub body: Body,
@@ -163,6 +165,7 @@ fn record(line: &str, provider: bool) -> Option<Panel> {
     }
     Some(Panel {
         title,
+        description: raw.description.and_then(|d| clip(&d, DETAIL_MAX)),
         icon: raw.icon.filter(|icon| !icon.is_empty()),
         body: Body::Items(sections),
     })
@@ -202,6 +205,7 @@ struct RawPanel {
     schema: String,
     kind: Option<String>,
     title: String,
+    description: Option<String>,
     icon: Option<String>,
     sections: Vec<RawSection>,
 }
@@ -404,6 +408,28 @@ mod tests {
         }
     }
 
+    /// S9: `description` is read for agent-declared panels too, cut at 200.
+    #[test]
+    fn a_description_is_read_and_bounded() {
+        let panel = parse(&record(json!({"schema": SCHEMA, "title": "t",
+            "description": "Credenciales fuera del alcance", "sections": []})))
+        .unwrap();
+        assert_eq!(
+            panel.description.as_deref(),
+            Some("Credenciales fuera del alcance")
+        );
+        let long = "d".repeat(300);
+        let panel = parse(&record(
+            json!({"schema": SCHEMA, "title": "t", "description": long, "sections": []}),
+        ))
+        .unwrap();
+        assert_eq!(panel.description.unwrap().chars().count(), DETAIL_MAX);
+        let none = parse(&record(
+            json!({"schema": SCHEMA, "title": "t", "sections": []}),
+        ));
+        assert_eq!(none.unwrap().description, None);
+    }
+
     /// S9: an action names a `command`, an `id` (≤ 200 chars) or both; one
     /// with neither, or a longer id, is no panel.
     #[test]
@@ -435,13 +461,14 @@ mod tests {
         }
     }
 
-    const PROVIDER_LINE: &str = r#"{"type":"panel","schema":"gentle-shell.panel/v1","kind":"items","title":"runeguard","sections":[{"title":"Candados","items":[{"label":"hml","actions":[{"label":"Cerrar","id":"close:hml"}]}]}]}"#;
+    const PROVIDER_LINE: &str = r#"{"type":"panel","schema":"gentle-shell.panel/v1","kind":"items","title":"runeguard","description":"Credenciales","sections":[{"title":"Candados","items":[{"label":"hml","actions":[{"label":"Cerrar","id":"close:hml"}]}]}]}"#;
 
     /// S9: a provider line is a panel record with `type: panel`.
     #[test]
     fn a_provider_line_is_a_panel_record() {
         let panel = parse_provider_line(PROVIDER_LINE).unwrap();
         assert_eq!(panel.title, "runeguard");
+        assert_eq!(panel.description.as_deref(), Some("Credenciales"));
         let action = &items(&panel)[0].items[0].actions[0];
         assert_eq!(action.id.as_deref(), Some("close:hml"));
         // A trailing CR (a Windows provider) is fine.
@@ -510,7 +537,7 @@ mod probes {
     fn ansi_styling_is_stripped_from_every_text() {
         let styled = "\u{1b}[1;31mhml\u{1b}[0m";
         let panel = parse(&[json!({"schema": SCHEMA, "title": styled,
-            "sections": [{"title": styled, "items": [
+            "description": styled, "sections": [{"title": styled, "items": [
                 {"label": styled, "detail": styled,
                  "actions": [{"label": styled, "command": "/x"}]}]}]})
         .to_string()])
@@ -519,6 +546,7 @@ mod probes {
         let item = &sections[0].items[0];
         for text in [
             panel.title.as_str(),
+            panel.description.as_deref().unwrap(),
             sections[0].title.as_deref().unwrap(),
             item.label.as_str(),
             item.detail.as_deref().unwrap(),

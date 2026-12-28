@@ -9,13 +9,14 @@
 
 mod process;
 
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gentle_core::extension_panel::Panel;
-use gentle_core::panel_provider::{self as core, Backoff, ProviderConfig};
+use gentle_core::panel_provider::{self as core, Backoff, LogoFormat, ProviderConfig};
 use gpui_kit::*;
 
 use process::{Event, Process};
@@ -54,6 +55,10 @@ pub struct Provider {
     config: ProviderConfig,
     state: State,
     panel: Option<Rc<Panel>>,
+    /// The configured rail icon, when it is a valid SVG.
+    icon: Option<Arc<[u8]>>,
+    /// The configured header logo, when it is a valid image.
+    logo: Option<Arc<Image>>,
     process: Option<Process>,
     started: Instant,
     backoff: Backoff,
@@ -73,6 +78,14 @@ impl Provider {
 
     pub fn panel(&self) -> Option<Rc<Panel>> {
         self.panel.clone()
+    }
+
+    pub fn icon(&self) -> Option<Arc<[u8]>> {
+        self.icon.clone()
+    }
+
+    pub fn logo(&self) -> Option<Arc<Image>> {
+        self.logo.clone()
     }
 
     /// The name its rail icon and the Integrations list show: its panel's
@@ -140,6 +153,8 @@ impl Providers {
                 config,
                 state: State::Starting,
                 panel: None,
+                icon: None,
+                logo: None,
                 process: None,
                 started: Instant::now(),
                 backoff: Backoff::default(),
@@ -148,6 +163,29 @@ impl Providers {
                 _restart: Task::ready(()),
             })
             .collect::<Vec<_>>();
+        for index in 0..list.len() {
+            let config = list[index].config.clone();
+            // Read once, off the main thread.
+            cx.spawn(async move |this, cx| {
+                let (icon, logo) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        (
+                            config.icon.as_deref().and_then(load_icon),
+                            config.logo.as_deref().and_then(load_logo),
+                        )
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    let provider = &mut this.list[index];
+                    provider.icon = icon;
+                    provider.logo = logo;
+                    cx.notify();
+                    cx.refresh_windows();
+                });
+            })
+            .detach();
+        }
         let mut this = Self {
             list,
             quitting: false,
@@ -313,6 +351,50 @@ impl Providers {
         drop(done);
         let _ = all_done.recv_timeout(QUIT_WAIT);
     }
+}
+
+/// The bytes of `path`, when it is a file of at most `max` bytes. Anything
+/// but a regular file (a FIFO, a device) is never opened, so it can't block.
+fn read_capped(path: &Path, max: usize) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(max as u64 + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() <= max).then_some(bytes)
+}
+
+/// A provider's rail icon: an SVG of at most 64 KiB that parses; else none
+/// (the puzzle piece). As with project logos (`workspace::checked_logo`),
+/// `<image>`s naming files are dropped and the cleaned tree is what is kept,
+/// so drawing it never reads another file.
+pub(crate) fn load_icon(path: &Path) -> Option<Arc<[u8]>> {
+    use resvg::usvg;
+    let bytes = read_capped(path, core::ICON_MAX_BYTES)?;
+    if !core::icon_svg(&bytes) {
+        return None;
+    }
+    let tree = usvg::Tree::from_data_nested(&bytes, &usvg::Options::default()).ok()?;
+    let cleaned = tree.to_string(&Default::default()).into_bytes();
+    core::icon_svg(&cleaned).then(|| cleaned.into())
+}
+
+/// A provider's header logo: a PNG, JPEG or SVG of at most 1 MiB and 4096
+/// px per side, checked as project logos are; else none.
+pub(crate) fn load_logo(path: &Path) -> Option<Arc<Image>> {
+    let bytes = read_capped(path, core::LOGO_MAX_BYTES)?;
+    let format = match core::logo_format(&bytes)? {
+        LogoFormat::Png => ImageFormat::Png,
+        LogoFormat::Jpeg => ImageFormat::Jpeg,
+        LogoFormat::Svg => ImageFormat::Svg,
+    };
+    let (_, bytes) = crate::features::workspace::checked_logo(bytes).ok()?;
+    Some(Arc::new(Image::from_bytes(format, bytes)))
 }
 
 #[cfg(test)]

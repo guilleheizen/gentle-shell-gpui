@@ -4,6 +4,8 @@
 //! the Agents panel. The session or the providers own the data; this view
 //! follows the one the workspace hands it and draws the frame and body.
 
+use std::sync::Arc;
+
 use gentle_core::extension_panel::{Action, Body, Item, Panel, Tone};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
@@ -40,6 +42,15 @@ pub fn icon(name: Option<&str>) -> IconName {
         .unwrap_or(IconName::Puzzle)
 }
 
+/// A provider's rail icon: its configured SVG, painted as a mask like the
+/// bundled icons, else the puzzle piece.
+pub fn provider_icon(svg: Option<&Arc<[u8]>>) -> Icon {
+    match svg {
+        Some(svg) => Icon::default().data(svg),
+        None => Icon::new(IconName::Puzzle),
+    }
+}
+
 /// Where the shown panel comes from.
 enum Source {
     Session(WeakEntity<SessionView>),
@@ -58,6 +69,8 @@ enum Origin {
         providers: Entity<Providers>,
         state: State,
         ready: bool,
+        icon: Option<Arc<[u8]>>,
+        logo: Option<Arc<Image>>,
     },
 }
 
@@ -131,6 +144,8 @@ impl ExtensionPanelDock {
                         providers: providers.clone(),
                         state: provider.state().clone(),
                         ready: provider.accepts_actions(),
+                        icon: provider.icon(),
+                        logo: provider.logo(),
                     },
                 })
             }
@@ -312,12 +327,18 @@ impl Render for ExtensionPanelDock {
             .as_ref()
             .map(|panel| panel.title.clone())
             .unwrap_or_else(|| self.id.clone());
-        let (header_icon, state) = match shown.as_ref().map(|shown| &shown.origin) {
-            Some(Origin::Provider { state, .. }) => {
-                (Icon::new(IconName::Puzzle), Some(state.clone()))
-            }
+        let description = panel.as_ref().and_then(|panel| panel.description.clone());
+        let (header_icon, logo, state) = match shown.as_ref().map(|shown| &shown.origin) {
+            Some(Origin::Provider {
+                icon, logo, state, ..
+            }) => (
+                provider_icon(icon.as_ref()),
+                logo.clone(),
+                Some(state.clone()),
+            ),
             _ => (
                 Icon::new(icon(panel.as_ref().and_then(|panel| panel.icon.as_deref()))),
+                None,
                 None,
             ),
         };
@@ -359,22 +380,46 @@ impl Render for ExtensionPanelDock {
                 .children(blocks)
                 .into_any_element()
         };
+        let mark = match logo {
+            Some(logo) => div()
+                .debug_selector(|| "extension-panel-logo".into())
+                .flex_none()
+                .size(rems(28. / 16.))
+                .child(img(logo).size_full().object_fit(ObjectFit::Contain))
+                .into_any_element(),
+            None => header_icon
+                .small()
+                .text_color(ui::muted())
+                .into_any_element(),
+        };
         v_flex()
             .debug_selector(|| "extension-panel-dock".into())
             .size_full()
             .min_h_0()
             .child(
                 ui::screen_header()
-                    .child(header_icon.small().text_color(ui::muted()))
+                    .child(mark)
                     .child(
-                        div()
+                        v_flex()
                             .flex_1()
                             .min_w_0()
-                            .truncate()
-                            .text_base()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(ui::fg())
-                            .child(title),
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(ui::fg())
+                                    .child(title),
+                            )
+                            .when_some(description, |d, description| {
+                                d.child(
+                                    div()
+                                        .debug_selector(|| "extension-panel-description".into())
+                                        .text_xs()
+                                        .text_color(ui::muted())
+                                        .child(description),
+                                )
+                            }),
                     )
                     .child(
                         ActionButton::new("extension-panel-close")

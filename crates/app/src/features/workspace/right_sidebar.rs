@@ -121,8 +121,9 @@ impl Workspace {
                     .list()
                     .iter()
                     .map(|provider| {
+                        let icon = extension_panels::provider_icon(provider.icon().as_ref());
                         let id = PanelRef::Provider(provider.id().to_string());
-                        (id, provider.title(), Icon::new(IconName::Puzzle))
+                        (id, provider.title(), icon)
                     })
                     .collect()
             })
@@ -2133,21 +2134,35 @@ mod extension_panel_tests {
         stop(&providers, &mut cx);
     }
 
-    /// S9/S11: a running provider's panel shows its title; an action writes
-    /// exactly its line to the provider's stdin, and an agent-style
-    /// `command` action is disabled.
+    /// S9/S11: a running provider's panel shows its logo, title and
+    /// description; an action writes exactly its line to the provider's
+    /// stdin, and an agent-style `command` action is disabled.
     #[cfg(unix)]
     #[gpui_kit::test]
     fn a_provider_panel_shows_its_header_and_sends_actions(cx: &mut TestAppContext) {
         let files = crate::TestDir::new();
         let out = files.0.join("stdin");
+        let logo = files.0.join("logo.png");
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(16, 16)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        std::fs::write(&logo, png.into_inner()).unwrap();
+        let icon = files.0.join("runa.svg");
+        std::fs::write(
+            &icon,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 2v20" stroke="black"/></svg>"#,
+        )
+        .unwrap();
         let line = json!({"type": "panel", "schema": "gentle-shell.panel/v1",
-            "title": "runeguard",
+            "title": "runeguard", "description": "Credenciales fuera del alcance",
             "sections": [{"title": "Candados", "items": [{"label": "hml", "actions": [
                 {"label": "Cerrar", "id": "close:hml"},
                 {"label": "Agente", "command": "/runeguard close hml"}]}]}]});
         let script = format!("printf '%s\\n' '{line}'; exec cat > \"$0\"");
-        let config = crate::features::panel_providers::tests::sh("rune", &script, &out);
+        let mut config = crate::features::panel_providers::tests::sh("rune", &script, &out);
+        config.icon = Some(icon);
+        config.logo = Some(logo);
         let (workspace, providers, mut cx, _dir) = with_providers(cx, vec![config], true);
         let session = agent(&workspace, &mut cx);
         declare(&workspace, &session, &mut cx, "rune", Some("Agent rune"));
@@ -2160,7 +2175,8 @@ mod extension_panel_tests {
         );
 
         click(&workspace, &mut cx, "panel-provider-rune");
-        until_drawn(&mut cx, "extension-panel-action-0-0-0");
+        until_drawn(&mut cx, "extension-panel-description");
+        assert!(drawn(&mut cx, "extension-panel-logo"));
         assert!(!drawn(&mut cx, "panel-provider-state"), "running");
         assert_eq!(
             nodes("panel-provider-rune", &mut cx)[0]["aria"]["label"],
@@ -2211,6 +2227,10 @@ mod extension_panel_tests {
         assert_eq!(
             nodes("extension-panel-alpha", &mut cx)[0]["aria"]["toggled"],
             "True"
+        );
+        assert!(
+            !drawn(&mut cx, "extension-panel-description"),
+            "none declared"
         );
         declare(&workspace, &session, &mut cx, "alpha", None);
         assert!(!drawn(&mut cx, "extension-panel-dock"));

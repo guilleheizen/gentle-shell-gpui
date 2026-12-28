@@ -83,6 +83,7 @@ mod view;
 mod which_key;
 
 pub(crate) use all_sessions::SessionKey;
+pub(crate) use badge::checked_logo;
 pub(crate) use tab_panel::keyed_menu_item;
 #[cfg(test)]
 pub(crate) use view::tests::isolated as isolate_test_homes;

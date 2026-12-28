@@ -15,6 +15,10 @@ use serde_json::Value;
 pub const SETTINGS_KEY: &str = "panelProviders";
 /// A longer stdout line is skipped, not read.
 pub const LINE_MAX: usize = crate::extension_panel::RECORD_MAX;
+/// The largest rail icon (an SVG) read.
+pub const ICON_MAX_BYTES: usize = 64 * 1024;
+/// The largest header logo read.
+pub const LOGO_MAX_BYTES: usize = crate::workspaces::LOGO_MAX_BYTES;
 /// The longest stderr line kept to show (chars).
 pub const STDERR_MAX: usize = 200;
 
@@ -33,11 +37,16 @@ pub struct ProviderConfig {
     /// The program and its arguments.
     pub command: Vec<String>,
     pub cwd: Option<PathBuf>,
+    /// An absolute path to the rail icon's SVG.
+    pub icon: Option<PathBuf>,
+    /// An absolute path to the header logo (PNG, JPEG or SVG).
+    pub logo: Option<PathBuf>,
 }
 
 /// The providers `panelProviders` names, in its order. Entries without a
 /// valid id or a command, or with a `cwd` that is not an absolute path, and
-/// later entries repeating an id, are skipped.
+/// later entries repeating an id, are skipped; an `icon` or `logo` that is
+/// not an absolute path is none.
 pub fn configs(value: &Value) -> Vec<ProviderConfig> {
     let Some(entries) = value.as_array() else {
         return Vec::new();
@@ -75,6 +84,7 @@ fn config(entry: &Value) -> Option<ProviderConfig> {
             .filter(|text| !text.is_empty())
             .map(PathBuf::from)
     };
+    let absolute = |key: &str| text(key).filter(|path| path.is_absolute());
     // A relative folder would depend on where the app was started.
     let cwd = text("cwd");
     if cwd.as_ref().is_some_and(|cwd| !cwd.is_absolute()) {
@@ -84,6 +94,8 @@ fn config(entry: &Value) -> Option<ProviderConfig> {
         id: id.to_string(),
         command,
         cwd,
+        icon: absolute("icon"),
+        logo: absolute("logo"),
     })
 }
 
@@ -110,6 +122,39 @@ pub fn stderr_line(raw: &[u8]) -> Option<String> {
         return None;
     }
     Some(text.chars().take(STDERR_MAX).collect())
+}
+
+/// Whether `bytes` may be a provider's rail icon: at most
+/// [`ICON_MAX_BYTES`], starting with `<svg` or `<?xml`.
+pub fn icon_svg(bytes: &[u8]) -> bool {
+    if bytes.len() > ICON_MAX_BYTES {
+        return false;
+    }
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    let start = bytes.trim_ascii_start();
+    start.starts_with(b"<svg") || start.starts_with(b"<?xml")
+}
+
+/// A header logo's format, sniffed from its bytes as project logos are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogoFormat {
+    Png,
+    Jpeg,
+    Svg,
+}
+
+/// The format of a header logo: PNG, JPEG or SVG of at most
+/// [`LOGO_MAX_BYTES`]; anything else is none.
+pub fn logo_format(bytes: &[u8]) -> Option<LogoFormat> {
+    if bytes.len() > LOGO_MAX_BYTES {
+        return None;
+    }
+    match crate::workspaces::logo_extension(bytes)? {
+        "png" => Some(LogoFormat::Png),
+        "jpg" => Some(LogoFormat::Jpeg),
+        "svg" => Some(LogoFormat::Svg),
+        _ => None,
+    }
 }
 
 /// When to start a provider again after it exits: capped exponential
@@ -152,6 +197,10 @@ mod tests {
     }
 
     #[cfg(unix)]
+    const ABS: &str = "/opt/runeguard/runa.svg";
+    #[cfg(windows)]
+    const ABS: &str = r"C:\runeguard\runa.svg";
+    #[cfg(unix)]
     const DIR: &str = "/tmp";
     #[cfg(windows)]
     const DIR: &str = r"C:\runeguard";
@@ -163,6 +212,8 @@ mod tests {
             "id": "runeguard",
             "command": ["runeguard", "panel"],
             "cwd": DIR,
+            "icon": ABS,
+            "logo": ABS,
         }]));
         assert_eq!(
             read,
@@ -170,12 +221,14 @@ mod tests {
                 id: "runeguard".into(),
                 command: vec!["runeguard".into(), "panel".into()],
                 cwd: path(DIR),
+                icon: path(ABS),
+                logo: path(ABS),
             }]
         );
     }
 
     /// S8: entries keep the config's order; bad ones are skipped, a repeated
-    /// id keeps the first.
+    /// id keeps the first, and icon/logo must be absolute paths.
     #[test]
     fn bad_entries_are_skipped_and_order_is_kept() {
         let read = configs(&json!([
@@ -189,13 +242,16 @@ mod tests {
             {"id": "typed", "command": "runeguard panel"},
             {"id": "mixed", "command": ["x", 3]},
             "alpha",
-            {"id": "alpha", "command": ["a"], "cwd": ""},
+            {"id": "alpha", "command": ["a"], "icon": "runa.svg", "logo": 7, "cwd": ""},
             {"id": "zeta", "command": ["again"]},
         ]));
         let ids: Vec<_> = read.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(ids, ["zeta", "alpha"]);
         assert_eq!(read[0].command, ["z"]);
-        assert_eq!(read[1].cwd, None);
+        assert_eq!(
+            (&read[1].icon, &read[1].logo, &read[1].cwd),
+            (&None, &None, &None)
+        );
         for not_a_list in [json!(null), json!({}), json!("x"), json!([])] {
             assert!(configs(&not_a_list).is_empty(), "{not_a_list}");
         }
@@ -225,6 +281,42 @@ mod tests {
         let long = stderr_line(&[b'e'; 500]).unwrap();
         assert_eq!(long.chars().count(), STDERR_MAX);
         assert_eq!(stderr_line(b"caf\xe9").as_deref(), Some("caf\u{fffd}"));
+    }
+
+    /// S11: the rail icon is an SVG of at most 64 KiB.
+    #[test]
+    fn rail_icons_are_small_svgs() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"/>"#;
+        assert!(icon_svg(svg));
+        assert!(icon_svg(b"<?xml version=\"1.0\"?><svg/>"));
+        assert!(icon_svg(b"\xef\xbb\xbf  \n<svg/>"), "BOM and blank lines");
+        let mut big = b"<svg>".to_vec();
+        big.resize(ICON_MAX_BYTES, b' ');
+        assert!(icon_svg(&big), "at the bound");
+        big.push(b' ');
+        assert!(!icon_svg(&big), "past it");
+        for not in [&b""[..], b"\x89PNG\r\n\x1a\n", b"<html><svg/>", b"hello"] {
+            assert!(!icon_svg(not), "{not:?}");
+        }
+    }
+
+    /// S11: the logo is a PNG, JPEG or SVG of at most 1 MiB, by its bytes.
+    #[test]
+    fn logos_are_sniffed() {
+        assert_eq!(logo_format(b"\x89PNG\r\n\x1a\nrest"), Some(LogoFormat::Png));
+        assert_eq!(
+            logo_format(&[0xFF, 0xD8, 0xFF, 0xE0]),
+            Some(LogoFormat::Jpeg)
+        );
+        assert_eq!(logo_format(b"<svg/>"), Some(LogoFormat::Svg));
+        for not in [&b"GIF89a"[..], b"RIFF0000WEBP", &[0, 0, 1, 0], b"", b"text"] {
+            assert_eq!(logo_format(not), None, "{not:?}");
+        }
+        let mut big = b"\x89PNG\r\n\x1a\n".to_vec();
+        big.resize(LOGO_MAX_BYTES, 0);
+        assert_eq!(logo_format(&big), Some(LogoFormat::Png));
+        big.push(0);
+        assert_eq!(logo_format(&big), None);
     }
 
     fn secs(n: u64) -> Duration {
@@ -318,17 +410,19 @@ mod probes {
         assert_eq!(read[0].command, ["sh -c 'x'"]);
     }
 
-    /// S8: a relative `cwd` skips the whole entry, since it would run
-    /// somewhere unintended.
+    /// S8: icon and logo must be absolute (else none); a relative `cwd`
+    /// skips the whole entry, since it would run somewhere unintended.
     #[test]
     fn relative_paths_are_rejected() {
         let read = configs(&json!([
+            {"id": "rel", "command": ["x"], "icon": "runa.svg", "logo": "./logo.png"},
             {"id": "cwd", "command": ["x"], "cwd": "projects/runeguard"},
             {"id": "dot", "command": ["x"], "cwd": "."},
             {"id": "abs", "command": ["x"], "cwd": ABS},
         ]));
         let ids: Vec<_> = read.iter().map(|c| c.id.as_str()).collect();
-        assert_eq!(ids, ["abs"]);
-        assert_eq!(read[0].cwd.as_deref(), Some(std::path::Path::new(ABS)));
+        assert_eq!(ids, ["rel", "abs"]);
+        assert_eq!((&read[0].icon, &read[0].logo), (&None, &None));
+        assert_eq!(read[1].cwd.as_deref(), Some(std::path::Path::new(ABS)));
     }
 }
