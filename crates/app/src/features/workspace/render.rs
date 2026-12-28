@@ -182,7 +182,7 @@ impl Workspace {
         let scale = f32::from(window.rem_size()) / 16.;
         let x = event.event.position.x;
         let left_rail = self.layout_profiles.current().has(ToolPlacement::Left);
-        let right_rail = self.layout_profiles.current().has(ToolPlacement::Right);
+        let right_rail = self.right_rail_drawn(cx);
         let (distance, open, revision) = match drag.side {
             Side::Tabs if self.sidebar_compact => return,
             Side::Tabs => (
@@ -299,7 +299,8 @@ impl Render for Workspace {
         let vertical_tabs = profile.vertical_tabs();
         let horizontal_tabs = profile.horizontal_tabs();
         let left_rail = profile.has(ToolPlacement::Left);
-        let right_rail = profile.has(ToolPlacement::Right);
+        // Also with only extension icons on it (S14).
+        let right_rail = self.right_rail_drawn(cx);
         let title_utilities = profile.title_utilities;
         let original_controls = profile.original_controls;
         let profile_has_title = profile.has(ToolPlacement::Title);

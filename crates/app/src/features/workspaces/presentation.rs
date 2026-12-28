@@ -136,6 +136,15 @@ pub struct ToolShortcut {
     pub placement: ToolPlacement,
 }
 
+/// An extension panel's or panel provider's rail icon, by its stable key
+/// (`panel:<id>`, `provider:<id>`). It lives in the right rail or nowhere.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionShortcut {
+    pub key: String,
+    #[serde(default)]
+    pub hidden: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LayoutProfile {
     pub shortcuts: Vec<ToolShortcut>,
@@ -155,6 +164,15 @@ pub struct LayoutProfile {
     pub dock: LayoutTool,
     pub tabs_width: f32,
     pub files_width: f32,
+    /// The extension and provider icons someone hid or moved, in rail
+    /// order; a key whose tool is absent now is kept and ignored. Only
+    /// written once there is one, and older builds ignore the field.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "super::known_entries"
+    )]
+    pub extension_shortcuts: Vec<ExtensionShortcut>,
 }
 
 impl LayoutProfile {
@@ -187,6 +205,7 @@ impl LayoutProfile {
             dock: LayoutTool::Files,
             tabs_width: width,
             files_width: width,
+            extension_shortcuts: Vec::new(),
         }
     }
     /// Tab rows have exactly one placement, independently of the navigator.
@@ -242,6 +261,85 @@ impl LayoutProfile {
             self.shortcuts.insert(to, item);
         }
     }
+    /// The `present` extension icons (keys in their default order) in rail
+    /// order, each with whether it is hidden: the saved ones in their saved
+    /// order, then the ones never moved or hidden, shown, in default order.
+    pub fn extension_order(&self, present: &[String]) -> Vec<(String, bool)> {
+        let mut order: Vec<(String, bool)> = self
+            .extension_shortcuts
+            .iter()
+            .filter(|s| present.contains(&s.key))
+            .map(|s| (s.key.clone(), s.hidden))
+            .collect();
+        for key in present {
+            if !order.iter().any(|(k, _)| k == key) {
+                order.push((key.clone(), false));
+            }
+        }
+        order
+    }
+
+    /// Save every present icon's place before an edit, so the ones not
+    /// edited keep theirs.
+    fn remember_extensions(&mut self, present: &[String]) {
+        for (key, hidden) in self.extension_order(present) {
+            if !self.extension_shortcuts.iter().any(|s| s.key == key) {
+                self.extension_shortcuts
+                    .push(ExtensionShortcut { key, hidden });
+            }
+        }
+    }
+
+    pub fn set_extension_hidden(&mut self, present: &[String], key: &str, hidden: bool) {
+        if !present.iter().any(|k| k == key) {
+            return;
+        }
+        self.remember_extensions(present);
+        if let Some(s) = self.extension_shortcuts.iter_mut().find(|s| s.key == key) {
+            s.hidden = hidden;
+        }
+    }
+
+    /// Put `key` right before `target`, without duplicates; it shows.
+    pub fn move_extension_before(&mut self, present: &[String], key: &str, target: &str) {
+        if key == target || ![key, target].iter().all(|k| present.iter().any(|p| p == k)) {
+            return;
+        }
+        self.remember_extensions(present);
+        let Some(from) = self.extension_shortcuts.iter().position(|s| s.key == key) else {
+            return;
+        };
+        let mut item = self.extension_shortcuts.remove(from);
+        item.hidden = false;
+        if let Some(to) = self
+            .extension_shortcuts
+            .iter()
+            .position(|s| s.key == target)
+        {
+            self.extension_shortcuts.insert(to, item);
+        }
+    }
+
+    /// Swap a shown icon with the shown one above it (or below, `down`).
+    pub fn move_extension(&mut self, present: &[String], key: &str, down: bool) {
+        let shown: Vec<String> = self
+            .extension_order(present)
+            .into_iter()
+            .filter(|(_, hidden)| !hidden)
+            .map(|(key, _)| key)
+            .collect();
+        let Some(at) = shown.iter().position(|k| k == key) else {
+            return;
+        };
+        if down {
+            if let Some(next) = shown.get(at + 1) {
+                self.move_extension_before(present, next, key);
+            }
+        } else if let Some(before) = at.checked_sub(1).and_then(|i| shown.get(i)) {
+            self.move_extension_before(present, key, before);
+        }
+    }
+
     pub fn normalize(&mut self, preset: LayoutPreset) {
         // Older layouts could hide both tab presentations. Restore their
         // selected orientation without changing sessions or saved widths.
@@ -273,6 +371,15 @@ impl LayoutProfile {
         }
         self.tabs_width = gentle_core::workspaces::saved_sidebar_width(self.tabs_width);
         self.files_width = gentle_core::workspaces::saved_sidebar_width(self.files_width);
+        let mut keys = Vec::new();
+        self.extension_shortcuts.retain(|s| {
+            if keys.contains(&s.key) {
+                false
+            } else {
+                keys.push(s.key.clone());
+                true
+            }
+        });
     }
 }
 
@@ -577,6 +684,150 @@ mod tests {
         assert_eq!(p.current().tab_layout, TabLayout::Vertical);
         assert!(!p.current().workspace_visible && !p.current().sidebar_visible);
         assert_eq!(p.current().files_width, 420.);
+    }
+
+    fn keys(keys: &[&str]) -> Vec<String> {
+        keys.iter().map(|k| k.to_string()).collect()
+    }
+
+    fn shown(p: &LayoutProfile, present: &[String]) -> Vec<String> {
+        p.extension_order(present)
+            .into_iter()
+            .filter(|(_, hidden)| !hidden)
+            .map(|(key, _)| key)
+            .collect()
+    }
+
+    /// S14: an icon never hidden or moved shows in its default place; a
+    /// hidden one is gone from the rail and comes back where it was.
+    #[test]
+    fn extension_icons_hide_and_come_back_in_place() {
+        let present = keys(&["provider:rune", "panel:alpha", "panel:zeta"]);
+        let mut p = LayoutProfile::preset(LayoutPreset::Expanded);
+        assert_eq!(shown(&p, &present), present, "default order");
+        p.set_extension_hidden(&present, "panel:alpha", true);
+        assert_eq!(shown(&p, &present), keys(&["provider:rune", "panel:zeta"]));
+        p.set_extension_hidden(&present, "panel:alpha", false);
+        assert_eq!(shown(&p, &present), present, "back in its place");
+        // A key that isn't present now is not saved.
+        p.set_extension_hidden(&present, "panel:gone", true);
+        assert!(!p.extension_shortcuts.iter().any(|s| s.key == "panel:gone"));
+    }
+
+    #[test]
+    fn extension_icons_move_among_the_shown_ones() {
+        let present = keys(&["provider:rune", "panel:alpha", "panel:zeta"]);
+        let mut p = LayoutProfile::preset(LayoutPreset::Expanded);
+        p.move_extension(&present, "panel:zeta", false);
+        assert_eq!(
+            shown(&p, &present),
+            keys(&["provider:rune", "panel:zeta", "panel:alpha"])
+        );
+        p.move_extension(&present, "provider:rune", true);
+        assert_eq!(
+            shown(&p, &present),
+            keys(&["panel:zeta", "provider:rune", "panel:alpha"])
+        );
+        // The ends stay put; a hidden neighbour is stepped over.
+        p.move_extension(&present, "panel:zeta", false);
+        p.move_extension(&present, "panel:alpha", true);
+        assert_eq!(shown(&p, &present)[0], "panel:zeta");
+        p.set_extension_hidden(&present, "provider:rune", true);
+        p.move_extension(&present, "panel:alpha", false);
+        assert_eq!(shown(&p, &present), keys(&["panel:alpha", "panel:zeta"]));
+        // A drag puts it right before the icon it is dropped on, shown.
+        p.move_extension_before(&present, "provider:rune", "panel:zeta");
+        assert_eq!(
+            shown(&p, &present),
+            keys(&["panel:alpha", "provider:rune", "panel:zeta"])
+        );
+        // Built-in tools never move with them.
+        assert_eq!(
+            p.shortcuts,
+            LayoutProfile::preset(LayoutPreset::Expanded).shortcuts
+        );
+    }
+
+    /// S14: a saved key whose tool is absent now is kept, ignored, and
+    /// placed again when the tool comes back.
+    #[test]
+    fn an_absent_extensions_saved_key_is_kept() {
+        let all = keys(&["provider:rune", "panel:alpha"]);
+        let mut p = LayoutProfile::preset(LayoutPreset::Minimal);
+        p.set_extension_hidden(&all, "panel:alpha", true);
+        let now = keys(&["provider:rune"]);
+        p.move_extension(&now, "provider:rune", true);
+        p.set_extension_hidden(&now, "provider:rune", true);
+        p.set_extension_hidden(&now, "provider:rune", false);
+        p.normalize(LayoutPreset::Minimal);
+        assert_eq!(
+            p.extension_order(&now),
+            vec![("provider:rune".into(), false)]
+        );
+        assert!(
+            p.extension_shortcuts
+                .iter()
+                .any(|s| s.key == "panel:alpha" && s.hidden),
+            "kept while absent"
+        );
+        assert_eq!(shown(&p, &all), now, "still hidden when it is back");
+    }
+
+    /// S14: the saved format. A file from before the field loads with no
+    /// icon moved; one written without any change is the old file byte for
+    /// byte; with icons placed, the built-in fields are what they were.
+    #[test]
+    fn extension_placement_is_an_optional_field_next_to_the_built_in_ones() {
+        let old = LayoutProfile::preset(LayoutPreset::Expanded);
+        let mut old_json = serde_json::to_value(&old).unwrap();
+        assert!(
+            old_json.get("extension_shortcuts").is_none(),
+            "not written while empty"
+        );
+        old_json
+            .as_object_mut()
+            .unwrap()
+            .remove("extension_shortcuts");
+        let fixture = r#"{"shortcuts":[{"tool":"files","placement":"right"},
+            {"tool":"git","placement":"hidden"}],"tabs_visible":true,
+            "title_utilities":true,"original_controls":false,"tab_layout":"vertical",
+            "workspace_visible":true,"tabs_sidebar_hidden":false,"sidebar_visible":true,
+            "dock":"files","tabs_width":260.0,"files_width":300.0}"#;
+        let loaded: LayoutProfile = serde_json::from_str(fixture).unwrap();
+        assert!(loaded.extension_shortcuts.is_empty());
+        assert_eq!(loaded.shortcuts.len(), 2);
+        assert_eq!(loaded.shortcuts[1].placement, ToolPlacement::Hidden);
+
+        let mut placed = old.clone();
+        let present = keys(&["provider:rune", "panel:alpha"]);
+        placed.set_extension_hidden(&present, "panel:alpha", true);
+        let mut placed_json = serde_json::to_value(&placed).unwrap();
+        assert_eq!(
+            placed_json["extension_shortcuts"],
+            serde_json::json!([{"key": "provider:rune", "hidden": false},
+                {"key": "panel:alpha", "hidden": true}])
+        );
+        placed_json
+            .as_object_mut()
+            .unwrap()
+            .remove("extension_shortcuts");
+        assert_eq!(placed_json, old_json, "built-in fields unchanged");
+        let text = serde_json::to_string(&placed).unwrap();
+        assert_eq!(
+            serde_json::from_str::<LayoutProfile>(&text).unwrap(),
+            placed
+        );
+
+        // Older builds read it: the struct ignores fields it doesn't know
+        // (no `deny_unknown_fields`), as it does a newer build's.
+        let mut newer = serde_json::to_value(&old).unwrap();
+        newer["some_later_field"] = serde_json::json!({"x": 1});
+        assert_eq!(serde_json::from_value::<LayoutProfile>(newer).unwrap(), old);
+        // An entry this build can't read drops only that entry.
+        let mut odd = serde_json::to_value(&placed).unwrap();
+        odd["extension_shortcuts"][0] = serde_json::json!({"key": 7});
+        let read = serde_json::from_value::<LayoutProfile>(odd).unwrap();
+        assert_eq!(read.extension_shortcuts, placed.extension_shortcuts[1..]);
     }
 
     /// The preset cards name each preset in the interface language: English

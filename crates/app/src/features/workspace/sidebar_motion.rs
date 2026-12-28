@@ -74,8 +74,8 @@ impl Workspace {
         cx: &App,
     ) -> responsive::Coexistence {
         let profile = self.layout_profiles.current();
-        let rails = usize::from(profile.has(ToolPlacement::Left))
-            + usize::from(profile.has(ToolPlacement::Right));
+        let rails =
+            usize::from(profile.has(ToolPlacement::Left)) + usize::from(self.right_rail_drawn(cx));
         let devices = self.devices.read(cx);
         // What the Command center hides takes no room from it.
         let device_request = if !self.home_hides_devices(cx)

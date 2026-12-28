@@ -20,6 +20,10 @@ use crate::shared::{language, ui};
 #[derive(Clone, Copy)]
 struct LayoutDrag(LayoutTool);
 
+/// An extension icon's row being dragged: its key and its title.
+#[derive(Clone)]
+struct ExtensionRowDrag(String, SharedString);
+
 struct DragLabel(SharedString);
 
 impl Render for DragLabel {
@@ -928,6 +932,139 @@ impl SettingsView {
                         .child(language::text(cx, "settings.appearance.layout.git_history")),
                 )
             })
+            .child(rows)
+            .when(!self.extension_tools.is_empty(), |d| {
+                d.child(self.extension_tool_rows(cx))
+            })
+    }
+
+    /// The extension and provider icons present now: shown in the right
+    /// rail or hidden, and their order. Hidden ones come back from here.
+    fn extension_tool_rows(&self, cx: &mut Context<Self>) -> Div {
+        let present: Vec<String> = self.extension_tools.iter().map(|t| t.0.clone()).collect();
+        let order = self.layout_profiles.current().extension_order(&present);
+        let mut rows = v_flex().gap_0p5();
+        for (index, (key, hidden)) in order.into_iter().enumerate() {
+            let Some((_, title, icon)) = self.extension_tools.iter().find(|t| t.0 == key) else {
+                continue;
+            };
+            let title = title.clone();
+            let status = if hidden {
+                language::text(cx, "settings.appearance.layout.extension_hidden")
+            } else {
+                language::text(cx, ToolPlacement::Right.label_key())
+            };
+            let choices = [(false, ToolPlacement::Right), (true, ToolPlacement::Hidden)];
+            let buttons = choices.map(|(hide, placement)| {
+                let (key, present) = (key.clone(), present.clone());
+                let tooltip = if hide {
+                    language::text(cx, "settings.appearance.layout.extension_hidden")
+                } else {
+                    language::text(cx, placement.label_key())
+                };
+                ActionButton::new(("layout-extension-placement", index * 2 + usize::from(hide)))
+                    .ghost()
+                    .xsmall()
+                    .selected(hidden == hide)
+                    .icon(Icon::new(if hide {
+                        IconName::EyeOff
+                    } else {
+                        IconName::PanelRight
+                    }))
+                    .tooltip(tooltip)
+                    .debug_selector({
+                        let key = key.clone();
+                        let place = if hide { "hidden" } else { "right" };
+                        move || format!("layout-extension-{place}-{key}")
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.edit_presentation(
+                            |p| p.current_mut().set_extension_hidden(&present, &key, hide),
+                            cx,
+                        );
+                    }))
+            });
+            let (drop_key, drop_present) = (key.clone(), present.clone());
+            rows = rows.child(
+                h_flex()
+                    .id(("layout-extension-row", index))
+                    .debug_selector({
+                        let key = key.clone();
+                        move || format!("layout-extension-row-{key}")
+                    })
+                    .min_w_0()
+                    .gap_2()
+                    .py_1p5()
+                    .px_1()
+                    .rounded_md()
+                    .border_b_1()
+                    .border_color(ui::border().opacity(0.5))
+                    .on_drag(
+                        ExtensionRowDrag(key.clone(), title.clone()),
+                        |drag, _, _, cx| cx.new(|_| DragLabel(drag.1.clone())),
+                    )
+                    .drag_over::<ExtensionRowDrag>(|style, _, _, _| {
+                        style.bg(ui::petal().opacity(0.18))
+                    })
+                    .on_drop(cx.listener(move |this, drag: &ExtensionRowDrag, _, cx| {
+                        this.edit_presentation(
+                            |p| {
+                                p.current_mut().move_extension_before(
+                                    &drop_present,
+                                    &drag.0,
+                                    &drop_key,
+                                )
+                            },
+                            cx,
+                        );
+                    }))
+                    .child(
+                        Icon::new(IconName::GripHorizontal)
+                            .xsmall()
+                            .text_color(ui::faint()),
+                    )
+                    .child(icon.clone().small().text_color(ui::muted()))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(div().text_sm().truncate().child(title))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(ui::muted())
+                                    .truncate()
+                                    .child(status),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .gap_0p5()
+                            .p_1()
+                            .rounded_lg()
+                            .bg(ui::well())
+                            .children(buttons),
+                    ),
+            );
+        }
+        v_flex()
+            .gap_1()
+            .pt_2()
+            .child(ui::section_label(language::text(
+                cx,
+                "settings.appearance.layout.extension_tools",
+            )))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(ui::muted())
+                    .child(language::text(
+                        cx,
+                        "settings.appearance.layout.extension_tools_hint",
+                    )),
+            )
             .child(rows)
     }
 }

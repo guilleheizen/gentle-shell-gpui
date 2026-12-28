@@ -9,6 +9,16 @@ pub(super) const ACTIVITY_BAR_WIDTH: f32 = 42.;
 #[derive(Clone, Copy)]
 struct ShortcutDrag(LayoutTool);
 
+/// An extension's or provider's rail icon being dragged: its key, and
+/// its title for the chip.
+#[derive(Clone)]
+struct ExtensionDrag(String, SharedString);
+
+/// The keys of extension icons, in the order given.
+fn extension_keys(rail: &[(PanelRef, SharedString, Icon)]) -> Vec<String> {
+    rail.iter().map(|(panel, _, _)| panel.key()).collect()
+}
+
 impl Workspace {
     pub(super) fn active_right_tool(&self, cx: &App) -> LayoutTool {
         if self.sidebar_history_active {
@@ -136,6 +146,140 @@ impl Workspace {
             }));
         }
         rail
+    }
+
+    /// Every extension icon present now, by key and in its default order,
+    /// with its title and icon: what Configuration lists to place.
+    pub(crate) fn extension_tools(&self, cx: &App) -> Vec<(String, SharedString, Icon)> {
+        self.extension_rail(cx)
+            .into_iter()
+            .map(|(panel, title, icon)| (panel.key(), title, icon))
+            .collect()
+    }
+
+    /// The extension icons the right rail shows, in the layout's order.
+    fn shown_extensions(&self, cx: &App) -> Vec<(PanelRef, SharedString, Icon)> {
+        let mut rail = self.extension_rail(cx);
+        let order = self
+            .layout_profiles
+            .current()
+            .extension_order(&extension_keys(&rail));
+        let mut shown = Vec::new();
+        for (key, _) in order.into_iter().filter(|(_, hidden)| !hidden) {
+            if let Some(at) = rail.iter().position(|(panel, _, _)| panel.key() == key) {
+                shown.push(rail.remove(at));
+            }
+        }
+        shown
+    }
+
+    /// The right rail is drawn: a built-in tool is placed there, or an
+    /// extension's icon shows there.
+    pub(super) fn right_rail_drawn(&self, cx: &App) -> bool {
+        self.layout_profiles.current().has(ToolPlacement::Right)
+            || !self.shown_extensions(cx).is_empty()
+    }
+
+    fn edit_extension_icons(
+        &mut self,
+        edit: impl FnOnce(&mut crate::features::workspaces::LayoutProfile, &[String]),
+        cx: &mut Context<Self>,
+    ) {
+        let present = extension_keys(&self.extension_rail(cx));
+        edit(self.layout_profiles.current_mut(), &present);
+        self.layout_edited(cx);
+    }
+
+    /// Move an extension's icon one place up (or `down`) among the shown.
+    pub(super) fn move_rail_extension(
+        &mut self,
+        panel: PanelRef,
+        down: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let key = panel.key();
+        self.edit_extension_icons(|p, present| p.move_extension(present, &key, down), cx);
+    }
+
+    /// An extension's icon dropped on another's: it goes right before it.
+    pub(super) fn drop_rail_extension(&mut self, key: &str, target: &str, cx: &mut Context<Self>) {
+        self.edit_extension_icons(
+            |p, present| p.move_extension_before(present, key, target),
+            cx,
+        );
+    }
+
+    /// Hide an extension's icon from the rail; its open panel closes and
+    /// the tool under it is back.
+    pub(super) fn hide_rail_extension(
+        &mut self,
+        panel: PanelRef,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = panel.key();
+        self.edit_extension_icons(|p, present| p.set_extension_hidden(present, &key, true), cx);
+        if self.extension_panel_ref() == Some(&panel) {
+            self.extension_panel = None;
+            self.refocus_after_sidebar_hide(window, cx);
+            cx.emit(WorkspaceEvent::FilesVisibilityChanged(
+                self.files_sidebar_visible(),
+            ));
+        }
+    }
+
+    fn extension_menu(
+        &mut self,
+        panel: PanelRef,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let weak = cx.entity().downgrade();
+        let shown = extension_keys(&self.shown_extensions(cx));
+        let at = shown.iter().position(|key| *key == panel.key());
+        let first = at == Some(0);
+        let last = at.is_some_and(|at| at + 1 == shown.len());
+        let up = language::text(cx, "workspace.rail.move_up");
+        let down = language::text(cx, "workspace.rail.move_down");
+        let hide = language::text(cx, "workspace.rail.hide_icon");
+        self.open_owned_menu(
+            "extension-icon-menu",
+            position,
+            move |menu, _, _| {
+                let moving = |down: bool| {
+                    let (weak, panel) = (weak.clone(), panel.clone());
+                    move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.close_menu(window, cx);
+                            this.move_rail_extension(panel.clone(), down, cx);
+                        });
+                    }
+                };
+                let hiding = {
+                    let (weak, panel) = (weak.clone(), panel.clone());
+                    move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.close_menu(window, cx);
+                            this.hide_rail_extension(panel.clone(), window, cx);
+                        });
+                    }
+                };
+                menu.item(
+                    PopupMenuItem::new(up)
+                        .disabled(first)
+                        .on_click(moving(false)),
+                )
+                .item(
+                    PopupMenuItem::new(down)
+                        .disabled(last)
+                        .on_click(moving(true)),
+                )
+                .item(PopupMenuItem::new(hide).on_click(hiding))
+            },
+            window,
+            cx,
+        );
     }
 
     fn extension_panel_ref(&self) -> Option<&PanelRef> {
@@ -812,6 +956,11 @@ impl Workspace {
         if let Some(target) = before {
             p.move_before(tool, target);
         }
+        self.layout_edited(cx);
+    }
+
+    /// A rail edit of the layout: Configuration sees it and it is saved.
+    fn layout_edited(&mut self, cx: &mut Context<Self>) {
         // A context-menu edit while Configuration is open must not be
         // overwritten by the settings view's next edit.
         if let Some((Overlay::Settings(view), _)) = &self.overlay {
@@ -934,6 +1083,9 @@ impl Workspace {
             PanelRef::Provider(id) => format!("panel-provider-{id}"),
             PanelRef::Session(id) => format!("extension-panel-{id}"),
         };
+        let key = panel.key();
+        let menu_panel = panel.clone();
+        let drag = ExtensionDrag(key.clone(), title.clone());
         h_flex()
             .id(SharedString::from(name.clone()))
             .debug_selector(move || name)
@@ -952,8 +1104,24 @@ impl Workspace {
                     .hover(|d| d.bg(ui::surface_hover()))
             })
             .tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.extension_menu(menu_panel.clone(), event.position, window, cx);
+                }),
+            )
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.toggle_extension_panel(panel.clone(), window, cx)
+            }))
+            .on_drag(drag, |drag, _, _, cx| {
+                let label = drag.1.clone();
+                cx.new(|_| DragChip(label))
+            })
+            .drag_over::<ExtensionDrag>(|style, _, _, _| style.bg(ui::petal().opacity(0.18)))
+            .on_drop(cx.listener(move |this, drag: &ExtensionDrag, _, cx| {
+                cx.stop_propagation();
+                this.drop_rail_extension(&drag.0, &key, cx);
             }))
             .child(icon)
             .test_support()
@@ -1059,7 +1227,7 @@ impl Workspace {
         // After the built-in tools, the panel providers' then the panels
         // the shown tab's agent declared.
         let extensions = if placement == ToolPlacement::Right {
-            self.extension_rail(cx)
+            self.shown_extensions(cx)
                 .into_iter()
                 .map(|(panel, title, icon)| self.extension_button(panel, title, icon, cx))
                 .collect()
@@ -2031,6 +2199,172 @@ mod extension_panel_tests {
         assert!(!drawn(&mut cx, "extension-panel-alpha"), "not this tab's");
         assert!(!drawn(&mut cx, "extension-panel-dock"));
         assert!(files_shown(&workspace, &mut cx));
+    }
+
+    /// Every built-in tool hidden from every rail, Files included.
+    fn hide_built_ins(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
+        act(workspace, cx, |ws, window, cx| {
+            let mut profiles = ws.presentation_snapshot(cx);
+            for s in &mut profiles.current_mut().shortcuts {
+                s.placement = super::ToolPlacement::Hidden;
+            }
+            ws.apply_presentation(profiles, window, cx);
+        });
+    }
+
+    /// The right rail is on screen (its panels toggle is only there).
+    fn right_rail(cx: &mut VisualTestContext) -> bool {
+        !nodes("right-sidebar-toggle", cx).is_empty()
+    }
+
+    /// S14: with every built-in tool hidden, an extension's icon still
+    /// brings the right rail, also under a screen; with nothing on the
+    /// right there is no rail, as before.
+    #[gpui_kit::test]
+    fn the_right_rail_shows_with_only_an_extension_icon(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _dir) = with_agent(cx);
+        let session = agent(&workspace, &mut cx);
+        hide_built_ins(&workspace, &mut cx);
+        assert!(!right_rail(&mut cx), "nothing on the right: no rail");
+        declare(&workspace, &session, &mut cx, "alpha", Some("Alpha"));
+        assert!(right_rail(&mut cx), "its icon brings the rail");
+        assert!(drawn(&mut cx, "extension-panel-alpha"));
+        act(&workspace, &mut cx, |ws, window, cx| {
+            ws.open_docs(window, cx)
+        });
+        assert!(drawn(&mut cx, "extension-panel-alpha"), "over a screen too");
+        act(&workspace, &mut cx, |ws, window, cx| {
+            ws.close_overlay(window, cx)
+        });
+        declare(&workspace, &session, &mut cx, "alpha", None);
+        assert!(!right_rail(&mut cx), "gone with its last icon");
+    }
+
+    fn top(cx: &mut VisualTestContext, selector: &'static str) -> gpui_kit::Pixels {
+        drawn(cx, selector);
+        cx.debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} drawn"))
+            .top()
+    }
+
+    /// What the window would save, read back as a later launch reads it.
+    fn reopened(
+        workspace: &Entity<Workspace>,
+        cx: &mut VisualTestContext,
+    ) -> crate::features::workspaces::LayoutProfiles {
+        let text = workspace.read_with(cx, |ws, cx| serde_json::to_string(&ws.snapshot(cx)));
+        let saved: crate::features::workspaces::SavedState =
+            serde_json::from_str(&text.unwrap()).unwrap();
+        crate::features::workspaces::LayoutProfiles::from_saved(&saved)
+    }
+
+    /// S14: an extension's icon hides and moves like a tool's; both are
+    /// saved by its key, the built-in tools stay as they were, and
+    /// Configuration's placement (what it sends) shows it again.
+    #[gpui_kit::test]
+    fn extension_icons_hide_move_and_come_back_saved(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _dir) = with_agent(cx);
+        let session = agent(&workspace, &mut cx);
+        declare(&workspace, &session, &mut cx, "alpha", Some("Alpha"));
+        declare(&workspace, &session, &mut cx, "zeta", Some("Zeta"));
+        let built_in = reopened(&workspace, &mut cx).expanded.shortcuts;
+        let alpha = || super::PanelRef::Session("alpha".into());
+        let zeta = || super::PanelRef::Session("zeta".into());
+
+        // Moving zeta up puts it above alpha, and a later launch too.
+        act(&workspace, &mut cx, |ws, _, cx| {
+            ws.move_rail_extension(zeta(), false, cx)
+        });
+        assert!(top(&mut cx, "extension-panel-zeta") < top(&mut cx, "extension-panel-alpha"));
+        let present = vec!["panel:alpha".to_string(), "panel:zeta".to_string()];
+        let saved = reopened(&workspace, &mut cx);
+        assert_eq!(
+            saved.current().extension_order(&present),
+            vec![("panel:zeta".into(), false), ("panel:alpha".into(), false)]
+        );
+        // A drag of alpha onto zeta puts it back above.
+        act(&workspace, &mut cx, |ws, _, cx| {
+            ws.drop_rail_extension("panel:alpha", "panel:zeta", cx)
+        });
+        assert!(top(&mut cx, "extension-panel-alpha") < top(&mut cx, "extension-panel-zeta"));
+
+        // Hiding alpha while it is open takes its icon and its panel away.
+        click(&workspace, &mut cx, "extension-panel-alpha");
+        assert!(drawn(&mut cx, "extension-panel-dock"));
+        act(&workspace, &mut cx, |ws, window, cx| {
+            ws.hide_rail_extension(alpha(), window, cx)
+        });
+        assert!(!drawn(&mut cx, "extension-panel-alpha"), "hidden");
+        assert!(!drawn(&mut cx, "extension-panel-dock"), "closed");
+        assert!(drawn(&mut cx, "extension-panel-zeta"));
+        let saved = reopened(&workspace, &mut cx);
+        assert_eq!(
+            saved.current().extension_order(&present),
+            vec![("panel:alpha".into(), true), ("panel:zeta".into(), false)]
+        );
+        assert_eq!(saved.expanded.shortcuts, built_in, "built-ins unchanged");
+
+        // Configuration's Right rail button for it: it is back, in place.
+        act(&workspace, &mut cx, |ws, window, cx| {
+            let mut profiles = ws.presentation_snapshot(cx);
+            profiles
+                .current_mut()
+                .set_extension_hidden(&present, "panel:alpha", false);
+            ws.apply_presentation(profiles, window, cx);
+        });
+        assert!(top(&mut cx, "extension-panel-alpha") < top(&mut cx, "extension-panel-zeta"));
+        assert!(
+            !reopened(&workspace, &mut cx)
+                .current()
+                .extension_order(&present)[0]
+                .1,
+            "saved shown"
+        );
+    }
+
+    /// S14: Configuration → Tool placement lists a hidden extension icon,
+    /// where hidden tools come back, and its Right rail button brings it
+    /// back to the rail, saved.
+    #[gpui_kit::test]
+    fn configuration_shows_a_hidden_extension_icon_again(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _dir) = with_agent(cx);
+        cx.update(|_, cx| cx.set_global(crate::features::settings::InertSettingsProbes));
+        let session = agent(&workspace, &mut cx);
+        declare(&workspace, &session, &mut cx, "alpha", Some("Alpha"));
+        act(&workspace, &mut cx, |ws, window, cx| {
+            ws.hide_rail_extension(super::PanelRef::Session("alpha".into()), window, cx)
+        });
+        act(&workspace, &mut cx, |ws, window, cx| {
+            ws.open_settings(window, cx);
+            if let Some((super::Overlay::Settings(view), _)) = &ws.overlay {
+                view.update(cx, |view, cx| view.show_tool_placement(cx));
+            }
+        });
+        assert!(!drawn(&mut cx, "extension-panel-alpha"));
+        assert!(drawn(&mut cx, "layout-extension-row-panel:alpha"), "listed");
+        // The row is below the page's fold: scroll it into view, then click
+        // on the frame after the page measured its miniatures.
+        let row = cx.debug_bounds("layout-extension-row-panel:alpha").unwrap();
+        cx.simulate_event(gpui_kit::ScrollEvent {
+            position: gpui_kit::point(row.center().x, gpui_kit::px(400.)),
+            delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
+                gpui_kit::px(0.),
+                gpui_kit::px(-3000.),
+            )),
+            ..Default::default()
+        });
+        for _ in 0..2 {
+            drawn(&mut cx, "layout-extension-right-panel:alpha");
+        }
+        click(&workspace, &mut cx, "layout-extension-right-panel:alpha");
+        assert!(drawn(&mut cx, "extension-panel-alpha"), "back in the rail");
+        let present = vec!["panel:alpha".to_string()];
+        assert_eq!(
+            reopened(&workspace, &mut cx)
+                .current()
+                .extension_order(&present),
+            vec![("panel:alpha".into(), false)]
+        );
     }
 
     #[cfg(unix)]

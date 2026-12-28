@@ -34,6 +34,15 @@ impl PanelRef {
             Self::Provider(id) | Self::Session(id) => id,
         }
     }
+
+    /// The stable key its rail icon's place is saved by in a layout:
+    /// `provider:<id>` or `panel:<id>`.
+    pub fn key(&self) -> String {
+        match self {
+            Self::Provider(id) => format!("provider:{id}"),
+            Self::Session(id) => format!("panel:{id}"),
+        }
+    }
 }
 
 /// The bundled icon a panel names, else the extensions' puzzle piece.

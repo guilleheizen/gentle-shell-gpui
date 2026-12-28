@@ -87,6 +87,9 @@ pub struct SettingsView {
     _capture_keys: Subscription,
     /// The two independently editable presentation presets.
     layout_profiles: LayoutProfiles,
+    /// The extension and provider icons present in the workspace now (key,
+    /// title, icon, in their default order), to place in Tool placement.
+    extension_tools: Vec<(String, SharedString, gpui_kit::component::Icon)>,
     page: SettingsPage,
     body_scroll: ScrollHandle,
     settings_search: Entity<InputState>,
@@ -192,6 +195,7 @@ impl SettingsView {
             initial.files_sidebar_visible(),
         );
         let layout_profiles = initial.presentation_snapshot(cx);
+        let extension_tools = initial.extension_tools(cx);
         let package = packages::PackageUiState::new(window, cx);
         let settings_search = cx.new(|cx| {
             InputState::new(window, cx)
@@ -271,6 +275,7 @@ impl SettingsView {
             tabs_sidebar_hidden,
             files_sidebar,
             layout_profiles,
+            extension_tools,
             page: SettingsPage::default(),
             body_scroll: ScrollHandle::new(),
             settings_search,
@@ -405,12 +410,18 @@ impl SettingsView {
                 )
             });
         let layout_profiles = workspace.read(cx).presentation_snapshot(cx);
+        let extension_tools = workspace.read(cx).extension_tools(cx);
+        let same_tools = |a: &[(String, SharedString, _)], b: &[(String, SharedString, _)]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (&a.0, &a.1) == (&b.0, &b.1))
+        };
         let changed = layout_profiles != self.layout_profiles
+            || !same_tools(&extension_tools, &self.extension_tools)
             || tab_layout != self.tab_layout
             || sidebar_compact != self.sidebar_compact
             || tabs_sidebar_hidden != self.tabs_sidebar_hidden
             || files_sidebar != self.files_sidebar;
         self.layout_profiles = layout_profiles;
+        self.extension_tools = extension_tools;
         self.tab_layout = tab_layout;
         self.sidebar_compact = sidebar_compact;
         self.tabs_sidebar_hidden = tabs_sidebar_hidden;
@@ -453,6 +464,11 @@ impl SettingsView {
     #[cfg(test)]
     pub fn tabs_sidebar_hidden(&self) -> bool {
         self.tabs_sidebar_hidden
+    }
+
+    #[cfg(test)]
+    pub(crate) fn show_tool_placement(&mut self, cx: &mut Context<Self>) {
+        self.navigate_to(SettingsPage::AppearanceTools, cx);
     }
 
     /// Open on Updates' app page, where this app's update is installed.
