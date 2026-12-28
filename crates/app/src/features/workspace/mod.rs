@@ -36,6 +36,7 @@ use crate::features::sessions::{OpenTab, SessionsEvent, SessionsView, resolved_o
 use crate::features::settings::{SettingsEvent, SettingsView};
 use crate::features::tower::TowerView;
 use crate::features::usage::{UsageEvent, UsageView};
+use crate::features::web_apps::WebAppView;
 use crate::features::welcome::{WelcomeEvent, WelcomeView};
 use crate::features::workspaces::{
     self, Badge, LayoutPreset, LayoutProfiles, LayoutTool, SavedMessage, SavedPane, SavedRecipient,

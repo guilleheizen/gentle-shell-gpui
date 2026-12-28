@@ -37,6 +37,7 @@ pub mod terminal;
 pub mod tower;
 pub mod updates;
 pub mod usage;
+pub mod web_apps;
 pub mod welcome;
 pub mod workspace;
 pub mod workspaces;

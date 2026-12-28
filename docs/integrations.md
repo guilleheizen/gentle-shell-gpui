@@ -35,6 +35,7 @@ How Gentle Shell GPUI connects to Gentle Shell (the `gentle-shell --mode rpc` ba
 | Generative UI (`gentle_ui`) | `features/genui/` (`extension.rs`, `gentle-ui.ts`), `gentle_core::genui` | Pi extension the app writes and passes with `--extension`; `gentle_ui` tool results, `gentle-ui.event` custom messages and `gentle-ui.outcome` widget lines in; `/gentle-ui:event` prompt out |
 | Extension panels (`gentle-shell.panel/v1`) | `features/extension_panels/`, `workspace/right_sidebar.rs`, `gentle_core::extension_panel` | `setWidget("gentle-shell.panel:<id>", [json])` in; the actions' registered `/` commands out through `run_extension_command` (see [Extension panels](#extension-panels)) |
 | Panel providers (`panelProviders`) | `features/panel_providers/`, `features/extension_panels/`, `settings/pages/integrations.rs`, `gentle_core::panel_provider` | Programs the app starts from `settings.json`: panel JSON lines on their stdout in, `{"type":"action","id":…}` lines on their stdin out (see [Panel providers](#panel-providers)) |
+| Web app tabs (`webApps`) | `features/web_apps/`, `workspace/right_sidebar.rs`, `gentle_core::web_app` | Programs a tab starts from `settings.json`: one `gentle-shell.web-app/v1` line on their stdout in, the loopback page it names shown in the system web view (see [Web apps](#web-apps)) |
 
 Common rule: every child process is created with `pi_rpc::command` (never `std::process::Command::new` directly) and, if it needs to find the user's tools, it gets `pi_rpc::child_path()` as `PATH`.
 
@@ -764,6 +765,38 @@ A minimal provider in `sh`:
 printf '%s\n' '{"type":"panel","schema":"gentle-shell.panel/v1","title":"Hello","description":"A provider","sections":[{"items":[{"label":"Ping","actions":[{"label":"Ping","id":"ping"}]}]}]}'
 while read -r line; do echo "got $line" >&2; done
 ```
+
+### Web apps
+
+A web app is a local program that serves a page; the app gives it a right-rail icon that opens a tab of its own, exactly as Gentle Tower's does (`features/web_apps/`, `gentle_core::web_app`). It is generic: nothing in the app knows any particular one.
+
+The app's `settings.json` (data dir) lists them under `webApps`; the key's presence is the opt-in, and it is read once at launch (restart the app after editing it). Example, the BrosCo map (`brosco-wiki config` prints this entry):
+
+```json
+"webApps": [
+  {
+    "id": "brosco-wiki",
+    "title": "Mapa de BrosCo",
+    "command": ["/Users/me/.local/bin/brosco-wiki", "serve", "--json"],
+    "icon": "/Users/me/.local/share/uv/tools/brosco-wiki/.../map.svg"
+  }
+]
+```
+
+- `id` follows the panel id rule (`[a-z0-9][a-z0-9._-]{0,63}`); web app ids and panel provider ids are separate namespaces. `title` (at most 80 characters) is the icon's tooltip and the tab's label. `command` is the program and its arguments (a non-empty list of strings, each one argument: no shell splits them). `cwd` is optional and must be an absolute path (absent: the user's home). Entries without a valid id, title or command, or with a relative `cwd`, are skipped (logged), the rest still load, and a repeated id keeps the first.
+- `icon` is checked and drawn as a panel provider's (an SVG of at most 64 KiB that starts with `<svg` or `<?xml` and parses, painted as a mask tinted like the built-in icons); missing, relative or invalid: the puzzle piece. The tab itself shows the web app kind's icon, not this one.
+- The rail shows one icon per entry, in config order, in every window, after the built-in tools and before the providers' and agents' panels. A click acts as Tower's: on the shown tab of that web app it closes it; when the window has one elsewhere it is revealed; otherwise a new tab opens (one per window per id). The icon looks selected while its tab is shown. Unlike the providers' and agents' icons, it is not yet in the rail's move and hide placement (it has no menu and is not listed in Configuration's tool placement); the key reserved for it there is `webapp:<id>` (`gentle_core::web_app::placement_key`).
+
+Lifecycle (`WebAppView`, the same pattern as `TowerView`): opening the tab starts `command` with `pi_rpc::command` and `pi_rpc::child_path()` as `PATH`, tied to its input like Tower's server (on Unix a `sh` wrapper stops the program once the app closes the pipe; the program's own stdin is closed), with stdout and stderr piped. The tab reads stdout line by line until one is the ready line:
+
+```json
+{"schema":"gentle-shell.web-app/v1","url":"http://127.0.0.1:53817/<token>/"}
+```
+
+- Extra keys are ignored; any other line is skipped. Only `http://127.0.0.1:<port>/…`, `http://localhost:<port>/…` or `http://[::1]:<port>/…` is shown (the loopback-only rule): any other URL is refused, the program is stopped and the tab fails naming the refused URL. After the ready line both pipes keep being read in the background so the program never blocks on them.
+- States: Starting (a spinner with the title), Ready (the page in the system web view), Failed (the program's last stderr lines, or "It exited without a URL.", with **Try again**, which starts it again). Shown, hidden and covered as Tower is in `sync_web_views`: a hidden tab drops the page, a screen over it only conceals it.
+- The program stops when its tab closes, when its view is dropped and when the app quits: its input closes and the wrapper sends it SIGTERM; one still running after 2 s (it ignores SIGTERM) is killed with SIGKILL together with its process group (the wrapper runs in a group of its own, so what the program started goes too). Closing a tab never waits for this (it runs on a thread of its own); quitting waits for it, at most those 2 s and the kill. Tower's server is stopped the same way. Being an asynchronous list of a non-interactive `sh`, the program starts with SIGINT and SIGQUIT ignored (POSIX); SIGTERM and SIGHUP are at their default.
+- The tab is saved with the workspace with the web app's id as its pane `path`; it is restored from it only while `webApps` still names that id (otherwise it is left out, without a notice).
 
 ## `/` commands and native screens
 

@@ -834,7 +834,7 @@ impl Workspace {
     /// Tell agent panes whether their web views (an expanded HTML surface)
     /// may show: only those in the shown tab, with nothing over them. Only
     /// changes reach the panes, so hidden tabs aren't touched every frame.
-    /// Tower panes are told apart: a hidden tab drops their page, while a
+    /// Tower and web app panes are told apart: a hidden tab drops their page, while a
     /// screen or popover over them only conceals it, so it keeps its state.
     pub(super) fn sync_web_views(&mut self, covered: bool, cx: &mut App) {
         let in_tab: std::collections::HashSet<PaneId> = self
@@ -849,6 +849,19 @@ impl Workspace {
                 let shown = in_tab.contains(id);
                 tower.update(cx, |tower, cx| {
                     tower.set_shown(
+                        shown,
+                        covered || (shown && zoomed.is_some_and(|target| target != *id)),
+                        cx,
+                    )
+                });
+            }
+            // A web app's tab is told as Tower's is.
+            if pane.item.kind == PaneKind::WebApp
+                && let Ok(app) = pane.item.view.clone().downcast::<WebAppView>()
+            {
+                let shown = in_tab.contains(id);
+                app.update(cx, |app, cx| {
+                    app.set_shown(
                         shown,
                         covered || (shown && zoomed.is_some_and(|target| target != *id)),
                         cx,

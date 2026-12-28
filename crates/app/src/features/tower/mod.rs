@@ -17,6 +17,7 @@ use std::io::{BufRead as _, BufReader, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use gentle_core::tower::{ready_url, refused_json_flag};
 use gpui_kit::component::{h_flex, v_flex};
@@ -40,21 +41,72 @@ enum State {
     Failed(String),
 }
 
-/// The running `gentle-shell tower`. Closing its input stops it: the app
-/// quitting or crashing closes it too, so no server outlives the app.
-struct Server {
-    child: Child,
+/// How long a server whose input closed gets to end on its own before it
+/// and what it started are killed.
+const STOP_GRACE: Duration = Duration::from_secs(2);
+/// How often a stopping server is asked whether it ended.
+const STOP_POLL: Duration = Duration::from_millis(20);
+
+/// The running `gentle-shell tower` (or a web app's program,
+/// `features/web_apps`). Closing its input stops it: the app quitting or
+/// crashing closes it too, so no server outlives the app. One that doesn't
+/// end within [`STOP_GRACE`] (it ignores SIGTERM) is killed with its
+/// process group. Dropping it never waits: the stop runs on a thread of
+/// its own, so a stubborn server can't hang the window.
+pub(crate) struct Server {
+    child: Option<Child>,
     stdin: Option<ChildStdin>,
+}
+
+impl Server {
+    pub(crate) fn new(child: Child, stdin: Option<ChildStdin>) -> Self {
+        Self {
+            child: Some(child),
+            stdin,
+        }
+    }
+
+    /// Stop it here and now, waiting at most [`STOP_GRACE`] for it to end
+    /// before killing it (blocking: off the main thread, or when quitting).
+    pub(crate) fn stop(mut self) {
+        if let Some(child) = self.close() {
+            end(child);
+        }
+    }
+
+    /// Close its input; the process is the caller's to end.
+    fn close(&mut self) -> Option<Child> {
+        self.stdin.take();
+        self.child.take()
+    }
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
-        self.stdin.take();
-        if cfg!(not(unix)) {
-            let _ = self.child.kill();
+        if let Some(child) = self.close() {
+            std::thread::spawn(move || end(child));
         }
-        let _ = self.child.wait();
     }
+}
+
+/// Wait for `child`, whose input closed, to end, at most [`STOP_GRACE`]
+/// (none on Windows, where nothing ends it but a kill), then kill what is
+/// left of it and its process group, and reap it. One that ended in time
+/// was reaped: its pid may be reused, so nothing is signalled then.
+fn end(mut child: Child) {
+    let deadline = Instant::now()
+        + if cfg!(unix) {
+            STOP_GRACE
+        } else {
+            Duration::ZERO
+        };
+    while Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(None) => std::thread::sleep(STOP_POLL),
+            Ok(Some(_)) | Err(_) => return,
+        }
+    }
+    pi_rpc::kill_tree(&mut child);
 }
 
 /// `sh` that runs its arguments in the background, stops them once its
@@ -68,11 +120,14 @@ const TIED: &str = concat!(
 
 /// `command` run so that it ends when its input closes. Unix wraps it in
 /// [`TIED`]; Windows ends it on drop.
-fn tied_to_stdin(command: Command) -> Command {
+pub(crate) fn tied_to_stdin(command: Command) -> Command {
     if cfg!(not(unix)) {
         return command;
     }
     let mut tied = Command::new("/bin/sh");
+    // Its own process group, so a stop can kill it with all it started.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut tied, 0);
     tied.arg("-c")
         .arg(TIED)
         .arg("sh")
@@ -92,7 +147,7 @@ fn tied_to_stdin(command: Command) -> Command {
 
 /// Reads `pipe` to its end on a thread of its own, so the server never
 /// blocks writing to it.
-fn drain(pipe: impl std::io::Read + Send + 'static) {
+pub(crate) fn drain(pipe: impl std::io::Read + Send + 'static) {
     std::thread::spawn(move || std::io::copy(&mut { pipe }, &mut std::io::sink()));
 }
 
@@ -145,7 +200,7 @@ fn serve(cwd: &Path, json: bool) -> Result<(Server, String), String> {
         if let Some(url) = ready_url(&line) {
             drain(stdout);
             drain(stderr);
-            return Ok((Server { child, stdin }, url));
+            return Ok((Server::new(child, stdin), url));
         }
         line.clear();
     }
@@ -181,8 +236,12 @@ impl Focusable for TowerView {
 
 impl TowerView {
     pub fn new(cwd: PathBuf, cx: &mut Context<Self>) -> Self {
+        // Quitting waits for the server (at most its grace), as the thread
+        // a drop starts would die with the app.
         let quit = cx.on_app_quit(|this, _| {
-            this.server.take();
+            if let Some(server) = this.server.take() {
+                server.stop();
+            }
             async {}
         });
         let mut this = Self {
@@ -391,5 +450,78 @@ impl Render for TowerView {
             .p_6()
             .child(body)
             .into_any_element()
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::process::Stdio;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    use crate::features::web_apps::tests::{alive, pids_in, wait_dead, watchdog};
+
+    /// A server started tied to its input that ignores SIGTERM, as does
+    /// its child; their pids.
+    fn deaf(file: &std::path::Path) -> (super::Server, Vec<String>) {
+        let mut command = pi_rpc::command("/bin/sh");
+        command
+            .arg("-c")
+            .arg("trap '' TERM; sleep 600 & echo $$ $! > \"$0\"; echo ready; wait")
+            .arg(file);
+        let mut child = super::tied_to_stdin(command)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take();
+        let mut stdout = child.stdout.take().unwrap();
+        let mut line = [0u8; 6];
+        std::io::Read::read_exact(&mut stdout, &mut line).unwrap();
+        super::drain(stdout);
+        let pids = pids_in(file);
+        assert!(pids.iter().all(|pid| alive(pid)));
+        (super::Server::new(child, stdin), pids)
+    }
+
+    /// Quitting stops a server that ignores SIGTERM within its grace, and
+    /// it and its child are killed.
+    #[test]
+    fn stopping_a_server_that_ignores_sigterm_is_bounded() {
+        let dir = crate::TestDir::new();
+        let (server, pids) = deaf(&dir.0.join("pids"));
+        let done = watchdog(pids.clone(), Duration::from_secs(10));
+        let started = Instant::now();
+        server.stop();
+        let elapsed = started.elapsed();
+        done.store(true, Ordering::SeqCst);
+        assert!(
+            elapsed < super::STOP_GRACE + Duration::from_secs(1),
+            "the stop took {elapsed:?}"
+        );
+        for pid in &pids {
+            assert!(wait_dead(pid), "{pid} survived its server");
+        }
+    }
+
+    /// A server that ignores SIGTERM, as does its child, never blocks the
+    /// thread that drops it, and is killed with its child shortly after.
+    #[test]
+    fn dropping_a_server_that_ignores_sigterm_returns_at_once() {
+        let dir = crate::TestDir::new();
+        let (server, pids) = deaf(&dir.0.join("pids"));
+        let done = watchdog(pids.clone(), Duration::from_secs(10));
+        let started = Instant::now();
+        drop(server);
+        let elapsed = started.elapsed();
+        done.store(true, Ordering::SeqCst);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "the drop blocked {elapsed:?}"
+        );
+        for pid in &pids {
+            assert!(wait_dead(pid), "{pid} survived its server");
+        }
     }
 }

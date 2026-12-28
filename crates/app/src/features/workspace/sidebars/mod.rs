@@ -284,6 +284,7 @@ pub(super) fn pane_kind_name(kind: PaneKind, cx: &App) -> String {
         PaneKind::History => "workspace.pane_kind.git",
         PaneKind::Canvas => "workspace.pane_kind.canvas",
         PaneKind::Tower => "workspace.pane_kind.tower",
+        PaneKind::WebApp => "workspace.pane_kind.web_app",
         PaneKind::Browser => "workspace.pane_kind.browser",
     };
     language::text(cx, key)
@@ -299,6 +300,15 @@ pub(super) fn saved_title(pane: &SavedPane, cx: &App) -> SharedString {
     };
     if let Some(title) = &pane.title {
         return title.clone().into();
+    }
+    // A web app is called by its title while `webApps` names it.
+    if pane.kind == PaneKind::WebApp
+        && let Some(config) = pane
+            .path
+            .as_ref()
+            .and_then(|id| crate::features::web_apps::config(&id.to_string_lossy(), cx))
+    {
+        return config.title.into();
     }
     if let Some(path) = &pane.path {
         return name(path).into();
